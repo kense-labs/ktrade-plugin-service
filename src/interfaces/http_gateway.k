@@ -1208,5 +1208,259 @@ fn dispatch(
         return;
     }
 
+    // POST /v1/screener/scan  (Cross-market multi-factor screener + 5-TF MTF confluence)
+    if p == "/v1/screener/scan" && (req.method[..] == "POST" || req.method[..] == "GET") {
+        var syms: u8[..32][>..] = [];
+        var tf_in: u8[..16] = "1h";
+        var live_ov: i32 = -1;
+        var flt = kt_screen::ScanFilter { .. };
+
+        if req.method[..] == "POST" && req.body.len > 0 {
+            var nodes: json::Node[>..] = [];
+            var decoded: u8[>..] = [];
+            let root, _ = json::parse(req.body[..], nodes, decoded);
+            if root {
+                let t, tok = json::as_string(json::member(root, "tf"));
+                if tok && t.len > 0 { kplugin::normalize_timeframe(t, tf_in); }
+                let lv, lvok = json::as_bool(json::member(root, "live"));
+                if lvok { live_ov = if lv { 1 } else { 0 }; }
+                let mr, mrok = json::as_f64(json::member(root, "minRsi")); if mrok { flt.min_rsi = mr; }
+                let xr, xrok = json::as_f64(json::member(root, "maxRsi")); if xrok { flt.max_rsi = xr; }
+                let rv, rvok = json::as_f64(json::member(root, "minRvol")); if rvok { flt.min_rvol = rv; }
+                let sq, sqok = json::as_bool(json::member(root, "onlySqueeze")); if sqok { flt.only_squeeze = sq; }
+                let sa = json::member(root, "symbols");
+                if sa {
+                    var sn = sa.first;
+                    while sn && syms.len < 16 {
+                        let sv, sok = json::as_string(sn);
+                        if sok && sv.len > 0 {
+                            var ns: u8[..32] = "";
+                            if !kplugin::normalize_symbol(sv, ns) { kplugin::copy_trunc_str32(ns, sv); }
+                            syms.push(ns);
+                        }
+                        sn .= sn.next;
+                    }
+                }
+            }
+        }
+        if syms.len == 0 {
+            let defs: (const u8[:])[6] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "NVDA", "SPY"];
+            for d in defs {
+                var ns: u8[..32] = "";
+                ns.append(d);
+                syms.push(ns);
+            }
+        }
+
+        var rows: kt_screen::ScanResultRow[>..] = [];
+        for i in 0..syms.len {
+            var bars: kt_model::OHLCV[>..] = [];
+            var src: u8[>..] = [];
+            if !ktp_market::hub_fetch_bars(hub, syms[i][..], tf_in[..], 240, live_ov, bars, src) {
+                kt_data::generate_fixture_bars(syms[i][..], tf_in[..], 240, bars);
+            }
+            let row, ok = kt_screen::scan_symbol_bars(syms[i][..], tf_in[..], bars[..], 0.0, flt);
+            if ok { rows.push(row); }
+        }
+        kt_screen::sort_scan_rows(rows);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"tf\":"); json::format_string(out, tf_in[..]);
+        out.append(",\"count\":"); format(out, rows.len);
+        out.append(",\"results\":[");
+        for i in 0..rows.len {
+            if i > 0 { out.push(','); }
+            let r = rows[i];
+            out.append("{\"symbol\":"); json::format_string(out, r.symbol[..]);
+            out.append(",\"lastClose\":"); kt_format::format_fixed(out, r.last_close, 4);
+            out.append(",\"change24Pct\":"); kt_format::format_fixed(out, r.change_24_pct, 2);
+            out.append(",\"rsi14\":"); kt_format::format_fixed(out, r.rsi_14, 2);
+            out.append(",\"rvol\":"); kt_format::format_fixed(out, r.rvol, 2);
+            out.append(",\"pocDistPct\":"); kt_format::format_fixed(out, r.poc_dist_pct, 2);
+            out.append(",\"bbWidthPct\":"); kt_format::format_fixed(out, r.bb_width_pct, 2);
+            out.append(",\"isSqueeze\":"); out.append(if r.is_squeeze { "true" } else { "false" });
+            out.append(",\"mtfScore\":"); format(out, r.mtf_score);
+            out.append(",\"mtfDirs\":[");
+            for k in 0..5 {
+                if k > 0 { out.push(','); }
+                format(out, r.mtf_dirs[k]);
+            }
+            out.append("],\"compositeScore\":"); kt_format::format_fixed(out, r.composite_score, 2);
+            out.append(",\"signal\":"); json::format_string(out, r.signal_label[..]);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/market/spread?expr=ETHUSDT/BTCUSDT&tf=1h&limit=120&live=0|1
+    if p == "/v1/market/spread" && req.method[..] == "GET" {
+        var expr: u8[>..] = []; let _ = kboot_http::req_query(req, "expr", expr);
+        var tf_q: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf_q);
+        var lim_q: u8[>..] = []; let _ = kboot_http::req_query(req, "limit", lim_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        let q_expr: const u8[:] = if expr.len > 0 { expr[..] } else { "ETHUSDT/BTCUSDT" };
+        let fspec = kt_model::parse_formula_expr(q_expr);
+        if !fspec.valid {
+            json_err(resp, 400, "invalid_formula", "Expected binary spread/ratio formula such as ETHUSDT/BTCUSDT or NVDA/SPY");
+            return;
+        }
+        var tf_in: u8[..16] = "1h";
+        if tf_q.len > 0 { kplugin::normalize_timeframe(tf_q[..], tf_in); }
+        let lim = clamp(ktp_kchat::parse_i64_simple(lim_q[..], 120), 20, 500);
+        let live_ov = parse_live_flag(live_q[..]);
+
+        var ba: kt_model::OHLCV[>..] = [];
+        var bb: kt_model::OHLCV[>..] = [];
+        var sa: u8[>..] = [];
+        var sb: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, fspec.lhs[..], tf_in[..], lim, live_ov, ba, sa) ||
+           !ktp_market::hub_fetch_bars(hub, fspec.rhs[..], tf_in[..], lim, live_ov, bb, sb) {
+            json_err(resp, 502, "spread_unavailable", "Unable to fetch one or both formula legs");
+            return;
+        }
+        var synth: kt_model::OHLCV[>..] = [];
+        kt_model::synthesize_formula_bars(ba[..], bb[..], fspec.op, synth);
+        let last_c = if synth.len > 0 { synth[synth.len - 1].close } else { 0.0 };
+        let first_c = if synth.len > 0 { synth[0].close } else { 0.0 };
+        let chg_pct = if abs(first_c) > 1e-12 { ((last_c - first_c) / abs(first_c)) * 100.0 } else { 0.0 };
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"formula\":"); json::format_string(out, fspec.display[..]);
+        out.append(",\"lhs\":"); json::format_string(out, fspec.lhs[..]);
+        out.append(",\"rhs\":"); json::format_string(out, fspec.rhs[..]);
+        out.append(",\"tf\":"); json::format_string(out, tf_in[..]);
+        out.append(",\"lhsSource\":"); json::format_string(out, sa[..]);
+        out.append(",\"rhsSource\":"); json::format_string(out, sb[..]);
+        out.append(",\"count\":"); format(out, synth.len);
+        out.append(",\"lastClose\":"); kt_format::format_fixed(out, last_c, 6);
+        out.append(",\"changePct\":"); kt_format::format_fixed(out, chg_pct, 2);
+        out.append(",\"bars\":[");
+        let tail_start = max(0, synth.len - 60);
+        for i in tail_start..synth.len {
+            if i > tail_start { out.push(','); }
+            out.append("{\"t\":"); format(out, synth[i].time);
+            out.append(",\"o\":"); kt_format::format_fixed(out, synth[i].open, 6);
+            out.append(",\"h\":"); kt_format::format_fixed(out, synth[i].high, 6);
+            out.append(",\"l\":"); kt_format::format_fixed(out, synth[i].low, 6);
+            out.append(",\"c\":"); kt_format::format_fixed(out, synth[i].close, 6);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/paper/account | GET /v1/paper/journal | POST /v1/paper/order (Atomic Paper OMS)
+    if (p == "/v1/paper/account" || p == "/v1/paper/journal") && req.method[..] == "GET" {
+        var ppath: u8[>..] = [];
+        if !env("KTRADE_PAPER_PATH", ppath) || ppath.len == 0 {
+            if !kt_store::default_journal_path(ppath) { ppath.append("/tmp/ktrade_paper_account.json"); }
+        }
+        var acc = kt_exec::PaperAccount { .. };
+        if !kt_store::load_paper_account_file(ppath[..], acc) {
+            kt_exec::oms_reset_account(acc, 10000.0);
+        }
+        var jout: u8[>..] = [];
+        kt_store::serialize_paper_account_json(acc, jout);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"equityUsd\":"); kt_format::format_fixed(out, kt_exec::oms_equity_usd(acc), 2);
+        out.append(",\"account\":"); out.append(jout[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    if p == "/v1/paper/order" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected JSON body");
+            return;
+        }
+        var ppath: u8[>..] = [];
+        if !env("KTRADE_PAPER_PATH", ppath) || ppath.len == 0 {
+            if !kt_store::default_journal_path(ppath) { ppath.append("/tmp/ktrade_paper_account.json"); }
+        }
+        var acc = kt_exec::PaperAccount { .. };
+        if !kt_store::load_paper_account_file(ppath[..], acc) {
+            kt_exec::oms_reset_account(acc, 10000.0);
+        }
+
+        let act_s, act_ok = json::as_string(json::member(root, "action"));
+        let act: const u8[:] = if act_ok && act_s.len > 0 { act_s } else { "bracket" };
+        var sym_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        let s, sok = json::as_string(json::member(root, "symbol"));
+        if sok && s.len > 0 { let _ = kplugin::normalize_symbol(s, sym_in); }
+        let t, tok = json::as_string(json::member(root, "tf"));
+        if tok && t.len > 0 { kplugin::normalize_timeframe(t, tf_in); }
+
+        var ok_act = false;
+        var oid: i64 = 0;
+        if act == "reset" {
+            let cap, cap_ok = json::as_f64(json::member(root, "initialCapital"));
+            kt_exec::oms_reset_account(acc, if cap_ok && cap >= 100.0 { cap } else { 10000.0 });
+            ok_act = true;
+        } else if act == "cancel" {
+            let id_v, id_ok = json::as_i64(json::member(root, "orderId"));
+            if id_ok { ok_act = kt_exec::oms_cancel_order(acc, id_v); }
+        } else if act == "modify" {
+            let id_v, id_ok = json::as_i64(json::member(root, "orderId"));
+            let px_v, px_ok = json::as_f64(json::member(root, "price"));
+            if id_ok && px_ok { ok_act = kt_exec::oms_modify_order_price(acc, id_v, px_v); }
+        } else if act == "close" {
+            let px_v, px_ok = json::as_f64(json::member(root, "price"));
+            var close_px = if px_ok && px_v > 0.0 { px_v } else { 0.0 };
+            if close_px <= 0.0 {
+                var bars: kt_model::OHLCV[>..] = []; var src: u8[>..] = [];
+                if ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 30, -1, bars, src) && bars.len > 0 {
+                    close_px = bars[bars.len - 1].close;
+                }
+            }
+            if close_px > 0.0 {
+                ok_act = kt_exec::oms_close_position_market(acc, sym_in[..], tf_in[..], close_px, 0, now, "MANUAL");
+            }
+        } else {
+            var is_long = true;
+            let sd_s, sd_ok = json::as_string(json::member(root, "side"));
+            if sd_ok && (sd_s == "sell" || sd_s == "short" || sd_s == "SELL" || sd_s == "SHORT") { is_long = false; }
+            let ep_v, ep_ok = json::as_f64(json::member(root, "entry"));
+            var entry_px = if ep_ok && ep_v > 0.0 { ep_v } else { 0.0 };
+            if entry_px <= 0.0 {
+                var bars: kt_model::OHLCV[>..] = []; var src: u8[>..] = [];
+                if ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 30, -1, bars, src) && bars.len > 0 {
+                    entry_px = bars[bars.len - 1].close;
+                }
+            }
+            let sl_v, sl_ok = json::as_f64(json::member(root, "sl"));
+            let tp_v, tp_ok = json::as_f64(json::member(root, "tp"));
+            let sl_px = if sl_ok && sl_v > 0.0 { sl_v } else if is_long { entry_px * 0.98 } else { entry_px * 1.02 };
+            let tp_px = if tp_ok && tp_v > 0.0 { tp_v } else if is_long { entry_px * 1.04 } else { entry_px * 0.96 };
+            if act == "limit" {
+                let q_v, q_ok = json::as_f64(json::member(root, "qty"));
+                let qty = if q_ok && q_v > 0.0 { q_v } else if entry_px > 0.0 { 1000.0 / entry_px } else { 0.0 };
+                oid = kt_exec::oms_submit_order(acc, sym_in[..], tf_in[..], if is_long { kt_exec::OrderSide.Buy } else { kt_exec::OrderSide.Sell }, kt_exec::OrderKind.Limit, qty, entry_px, 0.0, sl_px, tp_px, false, 0, now, entry_px, "LIMIT");
+                ok_act = oid > 0;
+            } else {
+                oid = kt_exec::oms_submit_bracket_sized(acc, sym_in[..], tf_in[..], is_long, entry_px, sl_px, tp_px, 0, now);
+                ok_act = oid > 0;
+            }
+        }
+        let _ = kt_store::save_paper_account_atomic(ppath[..], acc);
+        var jout: u8[>..] = [];
+        kt_store::serialize_paper_account_json(acc, jout);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":"); out.append(if ok_act { "true" } else { "false" });
+        out.append(",\"orderId\":"); format(out, oid);
+        out.append(",\"equityUsd\":"); kt_format::format_fixed(out, kt_exec::oms_equity_usd(acc), 2);
+        out.append(",\"account\":"); out.append(jout[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, if ok_act { 200 } else { 400 }, out[..]);
+        return;
+    }
+
     json_err(resp, 404, "not_found", "Unknown endpoint");
 }

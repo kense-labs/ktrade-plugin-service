@@ -70,6 +70,8 @@ fn main() {
     let c_orderflow = kcli::ensure_command_path(app, "orderflow", "Fetch live L2 orderbook, OBI, liquidity walls & tape delta");
     let c_deriv     = kcli::ensure_command_path(app, "derivatives", "Fetch live perp Funding Rate, Open Interest & Basis");
     let c_risk      = kcli::ensure_command_path(app, "risk", "Compute formally verified position sizing, liquidation & portfolio VaR");
+    let c_scan      = kcli::ensure_command_path(app, "scan", "Run cross-market multi-factor screener & 5-TF MTF confluence");
+    let c_paper     = kcli::ensure_command_path(app, "paper", "Inspect or simulate local Paper OMS bracket order & journal");
     let c_share    = kcli::ensure_command_path(app, "share", "Share chart/backtest card to KChat [--confirm]");
 
     var ctx = kcli::Context { .. };
@@ -189,6 +191,49 @@ fn main() {
         out.append(",\"var99Pct\":"); kt_format::format_fixed(out, pr.var_99_pct, 3);
         out.append(",\"annVolPct\":"); kt_format::format_fixed(out, pr.ann_vol_pct, 2);
         out.append("}}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_scan {
+        let syms: (const u8[:])[5] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "NVDA", "SPY"];
+        let flt = kt_screen::ScanFilter { .. };
+        var rows: kt_screen::ScanResultRow[>..] = [];
+        for s in syms {
+            var bars: kt_model::OHLCV[>..] = [];
+            kt_data::generate_fixture_bars(s, tf[..], 240, bars);
+            let r, ok = kt_screen::scan_symbol_bars(s, tf[..], bars[..], 0.0, flt);
+            if ok { rows.push(r); }
+        }
+        kt_screen::sort_scan_rows(rows);
+        out.append("{\"ok\":true,\"tf\":"); json::format_string(out, tf[..]);
+        out.append(",\"results\":[");
+        for i in 0..rows.len {
+            if i > 0 { out.push(','); }
+            out.append("{\"symbol\":"); json::format_string(out, rows[i].symbol[..]);
+            out.append(",\"rsi14\":"); kt_format::format_fixed(out, rows[i].rsi_14, 2);
+            out.append(",\"mtfScore\":"); format(out, rows[i].mtf_score);
+            out.append(",\"signal\":"); json::format_string(out, rows[i].signal_label[..]);
+            out.push('}');
+        }
+        out.append("]}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_paper {
+        var acc = kt_exec::PaperAccount { .. };
+        kt_exec::oms_reset_account(acc, 10000.0);
+        var bars: kt_model::OHLCV[>..] = [];
+        kt_data::generate_fixture_bars(sym[..], tf[..], 60, bars);
+        let px = bars[bars.len - 1].close;
+        let oid = kt_exec::oms_submit_bracket_sized(acc, sym[..], tf[..], true, px, px * 0.98, px * 1.04, 0, kboot_ddd::now_ms());
+        var jout: u8[>..] = [];
+        kt_store::serialize_paper_account_json(acc, jout);
+        out.append("{\"ok\":"); out.append(if oid > 0 { "true" } else { "false" });
+        out.append(",\"orderId\":"); format(out, oid);
+        out.append(",\"account\":"); out.append(jout[..]);
+        out.append("}\n");
         write_stdout(out[..]);
         return;
     }

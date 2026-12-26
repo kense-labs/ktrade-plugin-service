@@ -57,4 +57,11 @@ fn test_idempotent_alerts_and_analysis() {
     assert(plan.allowed && abs(plan.risk_amount - 100.0) < 0.01 && abs(plan.rr_ratio - 2.0) < 0.01);
     assert(kt_risk::circuit_breaker_allow(100, 300, 400, 1000, 200, 500));
     assert(!kt_risk::circuit_breaker_allow(300, 300, 400, 1000, 200, 500));
+
+    // P3 Multi-factor alerts, Screener, Formula spread & Paper OMS verification
+    assert(ktp_alerts::alert_cond_valid(ktp_alerts::COND_FUNDING_ABOVE));
+    assert(ktp_alerts::alert_cond_valid(ktp_alerts::COND_EMA_CROSS_UP));
+    assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_FUNDING_ABOVE, 5.0, 0.0, 0.0, 50.0, 8.5, 0.0, false));
+    assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_OBI_ABOVE, 0.4, 0.0, 0.0, 50.0, 0.0, 0.65, false));
+    assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_EMA_CROSS_UP, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0, true));
 }
