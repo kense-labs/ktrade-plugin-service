@@ -1,7 +1,7 @@
 KLOCK	1
 project	ktrade_plugin_service	.	0.1.0	989ed4a98aebc2d6e267cae8a51d8c85c01b68c79018893091391d9f7c1b8948
-git	ktrade_core	https://github.com/kense-labs/ktrade-core	0.1.0	2feec0a873bd5b1fd6bb1182eebf04f97414c767	be4b54a79dce2fde54e6e5782deca8de6e85bbe4181e6e6276e2f5a2c24e519e	main
-git	ktrade_data	https://github.com/kense-labs/ktrade-data	0.1.0	f30f470caffc0b8b9f10587b782eb09f51000f34	1378b9c10159f9bcecf4c4df957e5644ab866da888004fefbde38e6b7aa7d5f9	main
+git	ktrade_core	https://github.com/kense-labs/ktrade-core	0.1.0	6fa216894504ee17949d18723a2db881ba25a20b	7ce188893d7d300d2efe9ca298b72269fd2c026050ef0628bf411d7d6316fd58	main
+git	ktrade_data	https://github.com/kense-labs/ktrade-data	0.1.0	ba6adc5a639aec73a969aed93687afd04bb3a4cf	4d7abf9580626f861c088253b18f01cec678347ca632b9f82a94172ad9112732	main
 git	kense_plugin_protocol	https://github.com/kense-labs/kense-plugin-protocol	0.1.0	7151b8182657d16c3e3ab4f03ef53b7ae3f54a93	80670fbf6d8a6d3044b79d6065fd1fc92de02d266dcdc948893e4fcc0e0e5156	main
 git	kcli	https://github.com/kense-labs/kcli	1.0.0	f7355ccf3bf32b8cc5c7d9aeb06212e4e58de4fe	00f2331b65ebcc6d4ed2144deca8f9deb8753b79e008d8ef83995415b2aacabb	f7355ccf3bf32b8cc5c7d9aeb06212e4e58de4fe
 git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	002573435e9016687f04bf25c868a04f494f7605	8f74273d9db86148d5b320bbd16589bf5ecef761835a2b22abfe578a3613befc	main
@@ -27,4 +27,4 @@ edge	7	5	run	main
 edge	8	5	run	main
 edge	8	6	run	main
 edge	10	5	run	main
-checksum	f4a302fe00e8fb14be1f92242df17467dc69c5ab7e14c9a2e0189f97bb61c876
+checksum	9684e8cc99cb2769db6079a5092e028c02d0cd11a0c2f55e30655cb8506155e6
