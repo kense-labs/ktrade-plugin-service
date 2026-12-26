@@ -64,4 +64,20 @@ fn test_idempotent_alerts_and_analysis() {
     assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_FUNDING_ABOVE, 5.0, 0.0, 0.0, 50.0, 8.5, 0.0, false));
     assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_OBI_ABOVE, 0.4, 0.0, 0.0, 50.0, 0.0, 0.65, false));
     assert(ktp_alerts::evaluate_multifactor_alert(ktp_alerts::COND_EMA_CROSS_UP, 0.0, 0.0, 0.0, 50.0, 0.0, 0.0, true));
+
+    // P5 Weighted Basket Hub + Portfolio Rebalance + Regime + Cross-Venue Carry + DeFiLlama + Read-Only Import
+    var b_bars: kt_model::OHLCV[>..] = []; var b_src: u8[>..] = [];
+    assert(ktp_market::hub_fetch_bars(hub, "0.5*NVDA + 0.5*AMD - SPY", "1D", 120, 0, b_bars, b_src));
+    assert(b_bars.len == 120 && b_src[..] == "BASKET DEMO");
+    let reg = kt_analytics::analyze_market_regime(bars[..], 8760.0);
+    assert(reg.hurst >= 0.05 && reg.hurst <= 0.95);
+    var carry = kt_analytics::VenueCarryReport { .. };
+    kt_data::load_cross_venue_carry("BTCUSDT", false, carry);
+    assert(carry.binance_px > 0.0);
+    var m2 = kt_data::OnChainLiquiditySnapshot { .. };
+    kt_data::load_defillama_liquidity(false, m2);
+    assert(m2.valid && m2.total_stable_b > 100.0);
+    var imp: kt_data::ImportedHolding[>..] = [];
+    assert(kt_data::parse_holdings_csv("symbol,qty,avg_entry,market_px\nBTCUSDT,0.2,80000,85000\nNVDA,10,120,140\n", imp));
+    assert(imp.len == 2);
 }

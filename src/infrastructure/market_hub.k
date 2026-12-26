@@ -14,7 +14,7 @@ const DEMO_TTL_MS:       i64 = 30000;
 struct CacheEntry {
     in_use:       bool = false,
     live:         bool = false,
-    symbol:       u8[..32] = "",
+    symbol:       u8[..48] = "",
     timeframe:    u8[..16] = "",
     source_badge: u8[..32] = "",
     fetched_ms:   i64 = 0,
@@ -62,9 +62,15 @@ fn hub_fetch_bars(
     out_bars: kt_model::OHLCV[>..]&,
     source_out: u8[>..]&,
 ) -> bool {
-    var sym: u8[..32] = "";
-    if !kplugin::normalize_symbol(raw_symbol, sym) {
-        kplugin::copy_trunc_str32(sym, "BTCUSDT");
+    var sym: u8[..48] = "";
+    if kt_model::is_basket_symbol(raw_symbol) || kt_model::is_formula_symbol(raw_symbol) {
+        sym.append(raw_symbol[0..min(raw_symbol.len, 48)]);
+    } else {
+        var norm32: u8[..32] = "";
+        if !kplugin::normalize_symbol(raw_symbol, norm32) {
+            kplugin::copy_trunc_str32(norm32, "BTCUSDT");
+        }
+        sym.append(norm32[..]);
     }
     var tf: u8[..16] = "";
     kplugin::normalize_timeframe(if raw_tf.len > 0 { raw_tf } else { "1h" }, tf);
@@ -121,7 +127,7 @@ fn hub_fetch_bars(
         bar_len: out_bars.len,
         ..
     };
-    kplugin::copy_trunc_str32(ent.symbol, sym[..]);
+    ent.symbol.append(sym[0..min(sym.len, 48)]);
     kplugin::copy_trunc_str16(ent.timeframe, tf[..]);
     kplugin::copy_trunc_str32(ent.source_badge, source_out[..]);
     hub.entries[dst] = ent;

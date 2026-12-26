@@ -74,6 +74,8 @@ fn main() {
     let c_paper     = kcli::ensure_command_path(app, "paper", "Inspect or simulate local Paper OMS bracket order & journal");
     let c_options   = kcli::ensure_command_path(app, "options", "Fetch Deribit options IV smile, 25D skew, Max Pain & Dealer GEX");
     let c_fa        = kcli::ensure_command_path(app, "fa", "Fetch SEC EDGAR XBRL fundamentals & US Treasury yield curve");
+    let c_portfolio = kcli::ensure_command_path(app, "portfolio", "Run multi-asset portfolio backtest & rebalancer (Risk Parity)");
+    let c_brief     = kcli::ensure_command_path(app, "brief", "Emit Six-Axiom Zero-Hallucination AI Research Fact-Pack (TA+Carry+Options+FA+Regime+Risk)");
     let c_share    = kcli::ensure_command_path(app, "share", "Share chart/backtest card to KChat [--confirm]");
 
     var ctx = kcli::Context { .. };
@@ -269,6 +271,68 @@ fn main() {
         out.append(",\"peRatio\":"); kt_format::format_fixed(out, fa.pe_ratio, 2);
         out.append(",\"fcfYieldPct\":"); kt_format::format_fixed(out, fa.fcf_yield_pct, 2);
         out.append(",\"yieldRegime\":"); json::format_string(out, yc.regime[..]);
+        out.append("}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_portfolio {
+        let psyms: (const u8[:])[4] = ["BTCUSDT", "ETHUSDT", "NVDA", "SPY"];
+        var flat_bars: kt_model::OHLCV[>..] = [];
+        var offs: i64[>..] = [];
+        var lens: i64[>..] = [];
+        for s in psyms {
+            var b: kt_model::OHLCV[>..] = [];
+            kt_data::generate_fixture_bars(s, tf[..], 240, b);
+            offs.push(flat_bars.len);
+            lens.push(b.len);
+            for bar in b { flat_bars.push(bar); }
+        }
+        var prep = kt_portfolio::PortfolioBacktestReport { .. };
+        let pcfg = kt_portfolio::PortfolioBacktestConfig { scheme: kt_portfolio::AllocScheme.RiskParityInvVol, rebal_cadence_bars: 24, .. };
+        kt_portfolio::run_portfolio_rebalance(flat_bars[..], offs[..], lens[..], 0, 8760.0, pcfg, prep);
+        out.append("{\"ok\":true,\"scheme\":\"Risk Parity\",\"assetCount\":"); format(out, prep.asset_count);
+        out.append(",\"rebalanceCount\":"); format(out, prep.rebalance_count);
+        out.append(",\"netPnlPct\":"); kt_format::format_fixed(out, prep.net_pnl_pct, 2);
+        out.append(",\"cagrPct\":"); kt_format::format_fixed(out, prep.cagr_pct, 2);
+        out.append(",\"sharpeRatio\":"); kt_format::format_fixed(out, prep.sharpe_ratio, 3);
+        out.append(",\"alphaPct\":"); kt_format::format_fixed(out, prep.alpha_pct, 2);
+        out.append(",\"maxDrawdownPct\":"); kt_format::format_fixed(out, prep.max_drawdown_pct, 2);
+        out.append(",\"totalFees\":"); kt_format::format_fixed(out, prep.total_fees, 2);
+        out.append("}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_brief {
+        var bars: kt_model::OHLCV[>..] = [];
+        kt_data::generate_fixture_bars(sym[..], tf[..], 260, bars);
+        var pack = ktp_analysis::AnalysisFactPack { .. };
+        let _ = ktp_analysis::compute_fact_pack(sym[..], tf[..], "DEMO FIXTURE", bars[..], pack);
+        let px = if pack.last_close > 0.0 { pack.last_close } else { 100.0 };
+        var carry = kt_analytics::VenueCarryReport { .. };
+        kt_data::load_cross_venue_carry(sym[..], false, carry);
+        var m2 = kt_data::OnChainLiquiditySnapshot { .. };
+        kt_data::load_defillama_liquidity(false, m2);
+        var surf = kt_options::OptionSurfaceSummary { .. }; var osrc: u8[>..] = [];
+        kt_data::load_option_surface(sym[..], px, 0.56, false, kboot_ddd::now_ms(), surf, osrc);
+        var fa = kt_data::FundamentalSnapshot { .. };
+        kt_data::load_fundamentals_with_fallback(sym[..], px, false, fa);
+        var yc = kt_data::YieldCurveSnapshot { .. };
+        kt_data::load_treasury_yield_curve(false, yc);
+        let reg = kt_analytics::analyze_market_regime(bars[..], 8760.0);
+        let plan = kt_risk::compute_fixed_risk_size(10000.0, 100, px, px * 0.98, px * 1.04, 2.0, 0.005, true);
+        out.append("{\"ok\":true,\"axioms\":6,\"symbol\":"); json::format_string(out, sym[..]);
+        out.append(",\"lastClose\":"); kt_format::format_fixed(out, px, 2);
+        out.append(",\"rsi14\":"); kt_format::format_fixed(out, pack.rsi14, 2);
+        out.append(",\"regime\":"); json::format_string(out, reg.current_label[..]);
+        out.append(",\"hurst\":"); kt_format::format_fixed(out, reg.hurst, 3);
+        out.append(",\"carrySignal\":"); json::format_string(out, carry.signal_label[..]);
+        out.append(",\"annFundingPct\":"); kt_format::format_fixed(out, carry.ann_funding_pct, 2);
+        out.append(",\"stablecoinM2B\":"); kt_format::format_fixed(out, m2.total_stable_b, 2);
+        out.append(",\"atmIvPct\":"); kt_format::format_fixed(out, surf.atm_iv * 100.0, 2);
+        out.append(",\"yieldRegime\":"); json::format_string(out, yc.regime[..]);
+        out.append(",\"verifiedQty\":"); kt_format::format_fixed(out, plan.qty, 6);
         out.append("}\n");
         write_stdout(out[..]);
         return;

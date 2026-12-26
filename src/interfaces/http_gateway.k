@@ -1730,5 +1730,375 @@ fn dispatch(
         return;
     }
 
+    // ── P5 Institutional Endpoints: Multi-Asset Portfolio Rebalancer, Regime Attribution,
+    //    Cross-Venue Carry + DeFiLlama M2, Read-Only Portfolio Importer & Six-Axiom AI Brief ──
+
+    // POST /v1/portfolio/backtest
+    if p == "/v1/portfolio/backtest" && req.method[..] == "POST" {
+        var syms: u8[..32][8] = [""; 8];
+        var sym_cnt: i64 = 0;
+        var scheme_ord: i64 = 1; // RiskParityInvVol default
+        var cadence: i64 = 24;
+        var init_cap: f64 = 10000.0;
+        var tf_in: u8[..16] = "1h";
+        var live_ov: i32 = 0;
+        if req.body.len > 0 {
+            var nodes: json::Node[>..] = []; var decoded: u8[>..] = [];
+            let root, _ = json::parse(req.body[..], nodes, decoded);
+            if root {
+                let sarr = json::member(root, "symbols");
+                if sarr {
+                    var it = sarr.first;
+                    while it && sym_cnt < 8 {
+                        let sv, sok = json::as_string(it);
+                        if sok && sv.len > 0 {
+                            var ns: u8[..32] = "";
+                            if kplugin::normalize_symbol(sv, ns) { syms[sym_cnt] = ns; sym_cnt += 1; }
+                        }
+                        it .= it.next;
+                    }
+                }
+                let sc, scok = json::as_string(json::member(root, "scheme"));
+                if scok {
+                    if sc == "equal_weight" || sc == "equal" { scheme_ord = 0; }
+                    else if sc == "risk_parity" { scheme_ord = 1; }
+                    else if sc == "momentum" || sc == "momentum_topk" { scheme_ord = 2; }
+                    else if sc == "vol_target" || sc == "vol_target_15" { scheme_ord = 3; }
+                }
+                let cad, cadok = json::as_i64(json::member(root, "cadence"));
+                if cadok && cad >= 1 && cad <= 1000 { cadence = cad; }
+                let cap_v, capok = json::as_f64(json::member(root, "initialCapital"));
+                if capok && cap_v >= 100.0 { init_cap = cap_v; }
+                let tf_s, tfok = json::as_string(json::member(root, "tf"));
+                if tfok && tf_s.len > 0 { kplugin::normalize_timeframe(tf_s, tf_in); }
+                let lv, lvok = json::as_bool(json::member(root, "live"));
+                if lvok { live_ov = if lv { 1 } else { 0 }; }
+            }
+        }
+        if sym_cnt < 2 {
+            sym_cnt = 4;
+            syms[0].clear(); syms[0].append("BTCUSDT");
+            syms[1].clear(); syms[1].append("ETHUSDT");
+            syms[2].clear(); syms[2].append("NVDA");
+            syms[3].clear(); syms[3].append("SPY");
+        }
+        var flat_bars: kt_model::OHLCV[>..] = [];
+        var offs: i64[>..] = [];
+        var lens: i64[>..] = [];
+        for i in 0..sym_cnt {
+            var b: kt_model::OHLCV[>..] = []; var bsrc: u8[>..] = [];
+            if !ktp_market::hub_fetch_bars(hub, syms[i][..], tf_in[..], 240, live_ov, b, bsrc) || b.len < 20 {
+                kt_data::generate_fixture_bars(syms[i][..], tf_in[..], 240, b);
+            }
+            offs.push(flat_bars.len);
+            lens.push(b.len);
+            for bar in b { flat_bars.push(bar); }
+        }
+        let ann_p: f64 = if tf_in[..] == "1D" { 252.0 } else if tf_in[..] == "4h" { 2190.0 } else { 8760.0 };
+        let sc = kt_portfolio::scheme_from_ord(scheme_ord);
+        let pcfg = kt_portfolio::PortfolioBacktestConfig {
+            initial_capital: init_cap, rebal_cadence_bars: cadence, scheme: sc, ..
+        };
+        var rep = kt_portfolio::PortfolioBacktestReport { .. };
+        kt_portfolio::run_portfolio_rebalance(flat_bars[..], offs[..], lens[..], 0, ann_p, pcfg, rep);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"scheme\":"); json::format_string(out, kt_portfolio::scheme_name(sc));
+        out.append(",\"tf\":"); json::format_string(out, tf_in[..]);
+        out.append(",\"assetCount\":"); format(out, rep.asset_count);
+        out.append(",\"sampleLen\":"); format(out, rep.sample_len);
+        out.append(",\"rebalanceCount\":"); format(out, rep.rebalance_count);
+        out.append(",\"netPnlPct\":"); kt_format::format_fixed(out, rep.net_pnl_pct, 2);
+        out.append(",\"cagrPct\":"); kt_format::format_fixed(out, rep.cagr_pct, 2);
+        out.append(",\"sharpeRatio\":"); kt_format::format_fixed(out, rep.sharpe_ratio, 3);
+        out.append(",\"calmarRatio\":"); kt_format::format_fixed(out, rep.calmar_ratio, 3);
+        out.append(",\"maxDrawdownPct\":"); kt_format::format_fixed(out, rep.max_drawdown_pct, 2);
+        out.append(",\"benchmarkPnlPct\":"); kt_format::format_fixed(out, rep.benchmark_pnl_pct, 2);
+        out.append(",\"alphaPct\":"); kt_format::format_fixed(out, rep.alpha_pct, 2);
+        out.append(",\"infoRatio\":"); kt_format::format_fixed(out, rep.info_ratio, 3);
+        out.append(",\"upCapturePct\":"); kt_format::format_fixed(out, rep.up_capture_pct, 1);
+        out.append(",\"downCapturePct\":"); kt_format::format_fixed(out, rep.down_capture_pct, 1);
+        out.append(",\"totalTurnoverPct\":"); kt_format::format_fixed(out, rep.total_turnover * 100.0, 1);
+        out.append(",\"totalFees\":"); kt_format::format_fixed(out, rep.total_fees, 2);
+        out.append(",\"finalEquity\":"); kt_format::format_fixed(out, rep.final_equity, 2);
+        out.append(",\"finalWeights\":[");
+        for i in 0..min(sym_cnt, rep.final_weights_pct.len) {
+            if i > 0 { out.push(','); }
+            out.append("{\"symbol\":"); json::format_string(out, syms[i][..]);
+            out.append(",\"weightPct\":"); kt_format::format_fixed(out, rep.final_weights_pct[i], 2);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/analytics/regime?symbol=BTCUSDT&tf=1h&live=0|1
+    if p == "/v1/analytics/regime" && req.method[..] == "GET" {
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var tf_q: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        var sym_in: u8[..48] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        if sym_q.len > 0 {
+            if kt_model::is_basket_symbol(sym_q[..]) || kt_model::is_formula_symbol(sym_q[..]) {
+                sym_in.clear(); sym_in.append(sym_q[0..min(sym_q.len, 48)]);
+            } else {
+                var n32: u8[..32] = "";
+                if kplugin::normalize_symbol(sym_q[..], n32) { sym_in.clear(); sym_in.append(n32[..]); }
+            }
+        }
+        if tf_q.len > 0 { kplugin::normalize_timeframe(tf_q[..], tf_in); }
+        var bars: kt_model::OHLCV[>..] = []; var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 300, parse_live_flag(live_q[..]), bars, src) {
+            kt_data::generate_fixture_bars(sym_in[..], tf_in[..], 300, bars);
+            src.clear(); src.append("DEMO FIXTURE");
+        }
+        let ann_p: f64 = if tf_in[..] == "1D" { 252.0 } else if tf_in[..] == "4h" { 2190.0 } else { 8760.0 };
+        let reg = kt_analytics::analyze_market_regime(bars[..], ann_p);
+        var lsig: f64[>..] = []; var ssig: f64[>..] = []; var xsig: f64[>..] = [];
+        kt_backtest::eval_ema_cross_signals(bars[..], 9, 21, lsig, xsig);
+        var an = kt_backtest::BacktestAnalytics { .. };
+        kt_backtest::run_institutional_backtest(bars[..], lsig[..], ssig[..], xsig[..], kt_backtest::BacktestConfig { .. }, an);
+        var attr: kt_analytics::RegimeAttributionRow[4] = [kt_analytics::RegimeAttributionRow { .. }; 4];
+        kt_analytics::compute_regime_attribution(bars[..], an.trades[..], attr);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, sym_in[..]);
+        out.append(",\"tf\":"); json::format_string(out, tf_in[..]);
+        out.append(",\"source\":"); json::format_string(out, src[..]);
+        out.append(",\"currentRegime\":"); json::format_string(out, reg.current_label[..]);
+        out.append(",\"hurst\":"); kt_format::format_fixed(out, reg.hurst, 3);
+        out.append(",\"annVolPct\":"); kt_format::format_fixed(out, reg.ann_vol_pct, 2);
+        out.append(",\"volPercentile\":"); kt_format::format_fixed(out, reg.vol_percentile, 1);
+        out.append(",\"efficiencyRatio\":"); kt_format::format_fixed(out, reg.efficiency_ratio, 3);
+        out.append(",\"pctTime\":[");
+        for i in 0..4 {
+            if i > 0 { out.push(','); }
+            kt_format::format_fixed(out, reg.pct_time[i], 1);
+        }
+        out.append("],\"attribution\":[");
+        for i in 0..4 {
+            if i > 0 { out.push(','); }
+            out.append("{\"regime\":"); json::format_string(out, attr[i].label[..]);
+            out.append(",\"trades\":"); format(out, attr[i].trades);
+            out.append(",\"wins\":"); format(out, attr[i].wins);
+            out.append(",\"winRatePct\":"); kt_format::format_fixed(out, attr[i].win_rate_pct, 1);
+            out.append(",\"netPnl\":"); kt_format::format_fixed(out, attr[i].net_pnl, 2);
+            out.append(",\"avgPnl\":"); kt_format::format_fixed(out, attr[i].avg_pnl, 2);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/analytics/carry?symbol=BTCUSDT&live=0|1
+    if p == "/v1/analytics/carry" && req.method[..] == "GET" {
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        let qsym: const u8[:] = if sym_q.len > 0 { sym_q[..] } else { "BTCUSDT" };
+        let lv = parse_live_flag(live_q[..]);
+        let use_live = if lv == 1 { true } else if lv == 0 { false } else { hub.default_live };
+
+        var carry = kt_analytics::VenueCarryReport { .. };
+        kt_data::load_cross_venue_carry(qsym, use_live, carry);
+        var m2 = kt_data::OnChainLiquiditySnapshot { .. };
+        kt_data::load_defillama_liquidity(use_live, m2);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"carry\":{\"symbol\":"); json::format_string(out, carry.symbol[..]);
+        out.append(",\"source\":"); json::format_string(out, carry.source_label[..]);
+        out.append(",\"binancePx\":"); kt_format::format_fixed(out, carry.binance_px, 2);
+        out.append(",\"coinbasePx\":"); kt_format::format_fixed(out, carry.coinbase_px, 2);
+        out.append(",\"perpPx\":"); kt_format::format_fixed(out, carry.perp_px, 2);
+        out.append(",\"cbPremiumBps\":"); kt_format::format_fixed(out, carry.cb_premium_bps, 2);
+        out.append(",\"perpBasisBps\":"); kt_format::format_fixed(out, carry.perp_basis_bps, 2);
+        out.append(",\"funding8hPct\":"); kt_format::format_fixed(out, carry.funding_8h_pct, 4);
+        out.append(",\"annFundingPct\":"); kt_format::format_fixed(out, carry.ann_funding_pct, 2);
+        out.append(",\"signal\":"); json::format_string(out, carry.signal_label[..]);
+        out.append("},\"onChainLiquidity\":{\"valid\":"); out.append(if m2.valid { "true" } else { "false" });
+        out.append(",\"source\":"); json::format_string(out, m2.source_label[..]);
+        out.append(",\"totalStablecoinB\":"); kt_format::format_fixed(out, m2.total_stable_b, 2);
+        out.append(",\"usdtDomPct\":"); kt_format::format_fixed(out, m2.usdt_dom_pct, 2);
+        out.append(",\"usdcDomPct\":"); kt_format::format_fixed(out, m2.usdc_dom_pct, 2);
+        out.append(",\"totalDefiTvlB\":"); kt_format::format_fixed(out, m2.total_tvl_b, 2);
+        out.append(",\"topChains\":[");
+        for i in 0..m2.top_count {
+            if i > 0 { out.push(','); }
+            out.append("{\"name\":"); json::format_string(out, m2.top_chains[i].name[..]);
+            out.append(",\"tvlB\":"); kt_format::format_fixed(out, m2.top_chains[i].tvl_b, 2);
+            out.push('}');
+        }
+        out.append("]}}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/portfolio/import-readonly (Read-only CSV/JSON holdings -> weights & black-swan stress test; zero API keys)
+    if p == "/v1/portfolio/import-readonly" && req.method[..] == "POST" {
+        var holdings: kt_data::ImportedHolding[>..] = [];
+        var ok_imp = false;
+        if req.body.len > 0 {
+            var csv_buf: u8[>..] = [];
+            var has_csv = false;
+            var has_json = false;
+            {
+                var nodes: json::Node[>..] = []; var decoded: u8[>..] = [];
+                let root, _ = json::parse(req.body[..], nodes, decoded);
+                if root {
+                    has_json = true;
+                    let csv_s, cok = json::as_string(json::member(root, "csv"));
+                    if cok && csv_s.len > 0 {
+                        csv_buf.append(csv_s);
+                        has_csv = true;
+                    }
+                }
+            }
+            if has_csv {
+                ok_imp = kt_data::parse_holdings_csv(csv_buf[..], holdings);
+            } else if has_json {
+                ok_imp = kt_data::parse_holdings_json(req.body[..], holdings);
+            } else {
+                ok_imp = kt_data::parse_holdings_csv(req.body[..], holdings);
+            }
+        }
+        if !ok_imp {
+            json_err(resp, 400, "invalid_holdings", "Provide {\"csv\":\"symbol,qty,avg_entry,market_px\\n...\"} or {\"holdings\":[...]}");
+            return;
+        }
+        let tot_v, cw, ew, upnl = kt_data::summarize_imported_holdings(holdings[..]);
+        var stress: kt_risk::StressScenarioResult[4] = [kt_risk::StressScenarioResult { .. }; 4];
+        kt_risk::run_stress_scenarios(max(100.0, tot_v), cw, ew, 1.0, 4.0, 15.0, stress);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"readOnly\":true,\"holdingCount\":"); format(out, holdings.len);
+        out.append(",\"totalValueUsd\":"); kt_format::format_fixed(out, tot_v, 2);
+        out.append(",\"unrealizedPnlUsd\":"); kt_format::format_fixed(out, upnl, 2);
+        out.append(",\"cryptoWeightPct\":"); kt_format::format_fixed(out, cw * 100.0, 2);
+        out.append(",\"equityWeightPct\":"); kt_format::format_fixed(out, ew * 100.0, 2);
+        out.append(",\"holdings\":[");
+        for i in 0..holdings.len {
+            if i > 0 { out.push(','); }
+            let h = holdings[i];
+            let val = h.qty * (if h.market_px > 0.0 { h.market_px } else { h.avg_entry });
+            let wp = if tot_v > 1e-9 { (val / tot_v) * 100.0 } else { 0.0 };
+            out.append("{\"symbol\":"); json::format_string(out, h.symbol[..]);
+            out.append(",\"qty\":"); kt_format::format_fixed(out, h.qty, 4);
+            out.append(",\"valueUsd\":"); kt_format::format_fixed(out, val, 2);
+            out.append(",\"weightPct\":"); kt_format::format_fixed(out, wp, 2);
+            out.push('}');
+        }
+        out.append("],\"stressScenarios\":[");
+        for i in 0..4 {
+            if i > 0 { out.push(','); }
+            out.append("{\"name\":"); json::format_string(out, stress[i].name[..]);
+            out.append(",\"shockPnlPct\":"); kt_format::format_fixed(out, stress[i].shock_pnl_pct, 2);
+            out.append(",\"shockPnlUsd\":"); kt_format::format_fixed(out, stress[i].shock_pnl_usd, 2);
+            out.append(",\"breachesCb\":"); out.append(if stress[i].breaches_cb { "true" } else { "false" });
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/brief?symbol=BTCUSDT&tf=1h&live=0|1 (Six-Axiom Zero-Hallucination AI Research Fact-Pack)
+    if p == "/v1/brief" && req.method[..] == "GET" {
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var tf_q: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        var sym_in: u8[..48] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        if sym_q.len > 0 {
+            if kt_model::is_basket_symbol(sym_q[..]) || kt_model::is_formula_symbol(sym_q[..]) {
+                sym_in.clear(); sym_in.append(sym_q[0..min(sym_q.len, 48)]);
+            } else {
+                var n32: u8[..32] = "";
+                if kplugin::normalize_symbol(sym_q[..], n32) { sym_in.clear(); sym_in.append(n32[..]); }
+            }
+        }
+        if tf_q.len > 0 { kplugin::normalize_timeframe(tf_q[..], tf_in); }
+        let lv = parse_live_flag(live_q[..]);
+        let use_live = if lv == 1 { true } else if lv == 0 { false } else { hub.default_live };
+
+        var bars: kt_model::OHLCV[>..] = []; var bsrc: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 260, lv, bars, bsrc) {
+            kt_data::generate_fixture_bars(sym_in[..], tf_in[..], 260, bars);
+            bsrc.clear(); bsrc.append("DEMO FIXTURE");
+        }
+        var pack = ktp_analysis::AnalysisFactPack { .. };
+        let _ = ktp_analysis::compute_fact_pack(sym_in[..], tf_in[..], bsrc[..], bars[..], pack);
+        let px = if pack.last_close > 0.0 { pack.last_close } else { 100.0 };
+
+        var carry = kt_analytics::VenueCarryReport { .. };
+        kt_data::load_cross_venue_carry(sym_in[..], use_live, carry);
+        var m2 = kt_data::OnChainLiquiditySnapshot { .. };
+        kt_data::load_defillama_liquidity(use_live, m2);
+
+        var surf = kt_options::OptionSurfaceSummary { .. };
+        var osrc: u8[>..] = [];
+        kt_data::load_option_surface(sym_in[..], px, 0.56, use_live, now, surf, osrc);
+
+        var fa = kt_data::FundamentalSnapshot { .. };
+        kt_data::load_fundamentals_with_fallback(sym_in[..], px, use_live, fa);
+        var yc = kt_data::YieldCurveSnapshot { .. };
+        kt_data::load_treasury_yield_curve(use_live, yc);
+
+        let ann_p: f64 = if tf_in[..] == "1D" { 252.0 } else if tf_in[..] == "4h" { 2190.0 } else { 8760.0 };
+        let reg = kt_analytics::analyze_market_regime(bars[..], ann_p);
+        let plan = kt_risk::compute_fixed_risk_size(10000.0, 100, px, px * 0.98, px * 1.04, 2.0, 0.005, true);
+        var stress: kt_risk::StressScenarioResult[4] = [kt_risk::StressScenarioResult { .. }; 4];
+        kt_risk::run_stress_scenarios(10000.0, 0.70, 0.30, 2.0, 4.0, 15.0, stress);
+        var worst_i: i64 = 0;
+        for i in 1..4 { if stress[i].shock_pnl_pct < stress[worst_i].shock_pnl_pct { worst_i = i; } }
+
+        var fp: u8[>..] = [];
+        ktp_analysis::format_fact_pack_json(pack, fp);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"axioms\":6,\"symbol\":"); json::format_string(out, sym_in[..]);
+        out.append(",\"tf\":"); json::format_string(out, tf_in[..]);
+        out.append(",\"ta\":"); out.append(fp[..]);
+        out.append(",\"microstructure\":{\"carrySource\":"); json::format_string(out, carry.source_label[..]);
+        out.append(",\"cbPremiumBps\":"); kt_format::format_fixed(out, carry.cb_premium_bps, 2);
+        out.append(",\"perpBasisBps\":"); kt_format::format_fixed(out, carry.perp_basis_bps, 2);
+        out.append(",\"annFundingPct\":"); kt_format::format_fixed(out, carry.ann_funding_pct, 2);
+        out.append(",\"carrySignal\":"); json::format_string(out, carry.signal_label[..]);
+        out.append(",\"onChainSource\":"); json::format_string(out, m2.source_label[..]);
+        out.append(",\"stablecoinM2B\":"); kt_format::format_fixed(out, m2.total_stable_b, 2);
+        out.append(",\"usdtDomPct\":"); kt_format::format_fixed(out, m2.usdt_dom_pct, 2);
+        out.append(",\"defiTvlB\":"); kt_format::format_fixed(out, m2.total_tvl_b, 2);
+        out.append("},\"options\":{\"source\":"); json::format_string(out, osrc[..]);
+        out.append(",\"dvol\":"); kt_format::format_fixed(out, surf.dvol, 2);
+        out.append(",\"atmIvPct\":"); kt_format::format_fixed(out, surf.atm_iv * 100.0, 2);
+        out.append(",\"skew25dPct\":"); kt_format::format_fixed(out, surf.skew_25d, 2);
+        out.append(",\"maxPain\":"); kt_format::format_fixed(out, surf.max_pain, 2);
+        out.append(",\"zeroGammaFlip\":"); kt_format::format_fixed(out, surf.zero_gamma_flip, 2);
+        out.append(",\"totalNetGexUsd\":"); kt_format::format_fixed(out, surf.total_net_gex, 2);
+        out.append("},\"fundamentals\":{\"valid\":"); out.append(if fa.valid { "true" } else { "false" });
+        out.append(",\"source\":"); json::format_string(out, fa.source_label[..]);
+        out.append(",\"ttmRevenueB\":"); kt_format::format_fixed(out, fa.ttm_revenue_b, 2);
+        out.append(",\"peRatio\":"); kt_format::format_fixed(out, fa.pe_ratio, 2);
+        out.append(",\"fcfYieldPct\":"); kt_format::format_fixed(out, fa.fcf_yield_pct, 2);
+        out.append("},\"macro\":{\"source\":"); json::format_string(out, yc.source_label[..]);
+        out.append(",\"yieldRegime\":"); json::format_string(out, yc.regime[..]);
+        out.append(",\"spreadBps\":"); kt_format::format_fixed(out, yc.spread_long_short_bps, 1);
+        out.append("},\"regime\":{\"currentRegime\":"); json::format_string(out, reg.current_label[..]);
+        out.append(",\"hurst\":"); kt_format::format_fixed(out, reg.hurst, 3);
+        out.append(",\"annVolPct\":"); kt_format::format_fixed(out, reg.ann_vol_pct, 2);
+        out.append(",\"volPercentile\":"); kt_format::format_fixed(out, reg.vol_percentile, 1);
+        out.append(",\"efficiencyRatio\":"); kt_format::format_fixed(out, reg.efficiency_ratio, 3);
+        out.append("},\"risk\":{\"allowed\":"); out.append(if plan.allowed { "true" } else { "false" });
+        out.append(",\"verifiedQty\":"); kt_format::format_fixed(out, plan.qty, 6);
+        out.append(",\"riskAmountUsd\":"); kt_format::format_fixed(out, plan.risk_amount, 2);
+        out.append(",\"rrRatio\":"); kt_format::format_fixed(out, plan.rr_ratio, 2);
+        out.append(",\"liqPrice\":"); kt_format::format_fixed(out, plan.liq_price, 2);
+        out.append(",\"worstStressShockPct\":"); kt_format::format_fixed(out, stress[worst_i].shock_pnl_pct, 2);
+        out.append(",\"worstScenario\":"); json::format_string(out, stress[worst_i].name[..]);
+        out.append("}}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
     json_err(resp, 404, "not_found", "Unknown endpoint");
 }
