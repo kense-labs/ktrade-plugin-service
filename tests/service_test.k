@@ -1,0 +1,54 @@
+import std;
+import kboot_ddd;
+import kboot_orm;
+import ktrade_core;
+import kense_plugin_protocol;
+import ktrade_plugin_service from "..";
+
+fn test_idempotent_alerts_and_analysis() {
+    assert(ktp_alerts::alert_should_fire_idempotent(0, 1700000000000, true));
+    assert(!ktp_alerts::alert_should_fire_idempotent(1700000000000, 1700000000000, true));
+    assert(!ktp_alerts::alert_should_fire_idempotent(1700000000000, 1699999999000, true));
+    assert(!ktp_alerts::alert_should_fire_idempotent(0, 1700000000000, false));
+    assert(ktp_alerts::evaluate_alert_condition(ktp_alerts::COND_CROSS_ABOVE, 100.0, 99.0, 101.0, 55.0));
+    assert(!ktp_alerts::evaluate_alert_condition(ktp_alerts::COND_CROSS_ABOVE, 100.0, 101.0, 102.0, 55.0));
+
+    var hub = ktp_market::MarketHub { .. };
+    var bars: kt_model::OHLCV[>..] = [];
+    var src: u8[>..] = [];
+    assert(ktp_market::hub_fetch_bars(hub, "btc", "1h", 120, 0, bars, src));
+    assert(hub.cache_misses == 1 && hub.cache_hits == 0);
+    assert(ktp_market::hub_fetch_bars(hub, "BTCUSDT", "1h", 120, 0, bars, src));
+    assert(hub.cache_hits == 1);
+
+    var pack = ktp_analysis::AnalysisFactPack { .. };
+    assert(ktp_analysis::compute_fact_pack("BTCUSDT", "1h", src[..], bars[..], pack));
+    assert(pack.valid && pack.last_close > 0.0 && pack.vpvr_poc > 0.0);
+
+    var card = kplugin::PluginCardEnvelope { .. };
+    ktp_analysis::build_ta_card(pack, "trade.ta", 1700000000000, card);
+    var wire: u8[>..] = [];
+    assert(kplugin::encode_card_envelope(card, wire));
+    assert(wire.len <= kplugin::MAX_CARD_WIRE_BYTES);
+
+    // SQLite WAL alert firing idempotency & recipe roundtrip
+    let db, err = ktp_store::open_db("/tmp/ktrade_plugin_unit_test.db");
+    assert(err.is_ok());
+    defer kboot_orm::db_close(db);
+
+    var rule = ktp_alerts::AlertRule { cond_kind: ktp_alerts::COND_CROSS_ABOVE, threshold: 90000.0, .. };
+    kplugin::copy_trunc_str48(rule.alert_id, "al_test_1");
+    assert(ktp_store::upsert_alert(db, rule));
+    let bar_ms = kboot_ddd::now_ms();
+    assert(ktp_store::record_alert_firing(db, "al_test_1", bar_ms, 91000.0, bar_ms));
+    // Second firing on identical bar_ms MUST be rejected!
+    assert(!ktp_store::record_alert_firing(db, "al_test_1", bar_ms, 91000.0, bar_ms + 10));
+
+    var rjson: u8[>..] = [];
+    kplugin::encode_trade_recipe_json(card.recipe, rjson);
+    assert(ktp_store::save_recipe(db, "rec_test_1", "BTCUSDT", "1h", rjson[..], "plot(close)", bar_ms));
+    var rjson2: u8[>..] = [];
+    var pine2: u8[>..] = [];
+    assert(ktp_store::load_recipe(db, "rec_test_1", rjson2, pine2));
+    assert(pine2[..] == "plot(close)" && rjson2.len > 10);
+}

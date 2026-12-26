@@ -1,0 +1,25 @@
+package {
+    name = "ktrade_plugin_service"
+    version = "0.1.0"
+    license = "MIT"
+    description = "Pure-K KTrade Analytics Plugin Service (:9010) & ktrade-cli shared by KChat and KStudio."
+    edition = "2026"
+}
+
+toolchain { version = ">=0.8.3" }
+
+dependencies {
+    ktrade_core           = { git = "kense-labs/ktrade-core" ref = "main" }
+    ktrade_data           = { git = "kense-labs/ktrade-data" ref = "main" }
+    kense_plugin_protocol = { git = "kense-labs/kense-plugin-protocol" ref = "main" }
+    kcli                  = { git = "kense-labs/kcli" ref = "f7355ccf3bf32b8cc5c7d9aeb06212e4e58de4fe" }
+    kboot_ddd             = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_http            = { git = "kense-labs/kboot-http" ref = "main" }
+    kboot_orm             = { git = "kense-labs/kboot-orm" ref = "main" }
+    kboot_realtime        = { git = "kense-labs/kboot-realtime" ref = "main" }
+}
+
+dev_dependencies {}
+
+build { entry = "main.k" output = "build" }
+test { directory = "tests" }

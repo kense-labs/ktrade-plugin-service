@@ -1,0 +1,790 @@
+// KTrade Plugin Service Interfaces — Pure-K HTTP Gateway (:9010)
+namespace ktp_http;
+
+import std;
+import json;
+import kboot_ddd;
+import kboot_http;
+import kboot_orm;
+import ktrade_core;
+import kense_plugin_protocol;
+import src.domain.alert_rules;
+import src.domain.analysis_summary;
+import src.infrastructure.market_hub;
+import src.infrastructure.storage_repo;
+import src.infrastructure.kchat_bridge;
+
+const DEFAULT_PINE_EMA_CROSS: const u8[:] =
+    "strategy(\"EMA 9/21 Cross\", overlay=true)\nfast = ta.ema(close, 9)\nslow = ta.ema(close, 21)\nplot(fast, color=#22C55E)\nplot(slow, color=#F59E0B)\nstrategy.entry(\"Long\", strategy.long, when=ta.crossover(fast, slow))\nstrategy.close(\"Long\", when=ta.crossunder(fast, slow))";
+
+fn cors_headers(resp: kboot_http::ResponseSync&) {
+    kboot_http::resp_set_header(resp, "Access-Control-Allow-Origin", "*");
+    kboot_http::resp_set_header(resp, "Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    kboot_http::resp_set_header(resp, "Access-Control-Allow-Headers", "Content-Type, Authorization, X-KChat-Plugin-Event");
+}
+
+fn json_err(resp: kboot_http::ResponseSync&, status: i32, code: const u8[:], msg: const u8[:]) {
+    var out: u8[>..] = [];
+    out.append("{\"ok\":false,\"code\":");
+    json::format_string(out, code);
+    out.append(",\"error\":");
+    json::format_string(out, msg);
+    out.push('}');
+    kboot_http::resp_json(resp, status, out[..]);
+}
+
+fn parse_live_flag(raw: const u8[:]) -> i32 {
+    if raw == "1" || raw == "true" { return 1; }
+    if raw == "0" || raw == "false" { return 0; }
+    -1
+}
+
+fn parse_f64_simple(s: const u8[:]) -> f64, bool {
+    if s.len == 0 { return 0.0, false; }
+    var i: i64 = 0;
+    var neg = false;
+    if s[0] == '-' { neg = true; i = 1; }
+    else if s[0] == '+' { i = 1; }
+    var int_p: f64 = 0.0;
+    var frac_p: f64 = 0.0;
+    var frac_div: f64 = 1.0;
+    var in_frac = false;
+    var digits: i64 = 0;
+    while i < s.len {
+        let ch = s[i];
+        if ch == '.' && !in_frac {
+            in_frac = true;
+            i += 1;
+            continue;
+        }
+        if ch < '0' || ch > '9' { return 0.0, false; }
+        let d = (ch - '0') as f64;
+        if in_frac {
+            frac_div *= 10.0;
+            frac_p += d / frac_div;
+        } else {
+            int_p = int_p * 10.0 + d;
+        }
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 { return 0.0, false; }
+    let v = int_p + frac_p;
+    return if neg { -v } else { v }, true;
+}
+
+fn evaluate_all_alerts(
+    db: const kboot_orm::Db&,
+    hub: ktp_market::MarketHub&,
+    bridge: const ktp_kchat::KChatBridgeConfig&,
+    fired_json_out: u8[>..]&,
+) -> i64 {
+    fired_json_out.clear();
+    fired_json_out.push('[');
+    var rules: ktp_alerts::AlertRule[>..] = [];
+    ktp_store::list_alerts(db, true, rules);
+
+    var fired_count: i64 = 0;
+    let now = kboot_ddd::now_ms();
+    var bars: kt_model::OHLCV[>..] = [];
+    var src: u8[>..] = [];
+    for r in rules {
+        if !ktp_market::hub_fetch_bars(hub, r.symbol[..], r.timeframe[..], 120, -1, bars, src) {
+            continue;
+        }
+        var pack = ktp_analysis::AnalysisFactPack { .. };
+        if !ktp_analysis::compute_fact_pack(r.symbol[..], r.timeframe[..], src[..], bars[..], pack) {
+            continue;
+        }
+        let cond_hit = ktp_alerts::evaluate_alert_condition(
+            r.cond_kind, r.threshold, pack.prev_close, pack.last_close, pack.rsi14
+        );
+        if !ktp_alerts::alert_should_fire_idempotent(r.last_fired_bar_ms, pack.bar_open_time_ms, cond_hit) {
+            continue;
+        }
+        if !ktp_store::record_alert_firing(db, r.alert_id[..], pack.bar_open_time_ms, pack.last_close, now) {
+            continue;
+        }
+        var card = kplugin::PluginCardEnvelope { .. };
+        ktp_analysis::build_alert_card(r, pack.last_close, src[..], now, card);
+        var wire: u8[>..] = [];
+        let _ = kplugin::encode_card_envelope(card, wire);
+        var kresp: u8[>..] = [];
+        let pushed = if r.channel_id.len > 0 {
+            ktp_kchat::send_card_to_kchat(bridge, r.channel_id[..], r.channel_type, wire[..], kresp)
+        } else {
+            false
+        };
+
+        if fired_count > 0 { fired_json_out.push(','); }
+        fired_count += 1;
+        fired_json_out.append("{\"alertId\":");
+        json::format_string(fired_json_out, r.alert_id[..]);
+        fired_json_out.append(",\"symbol\":");
+        json::format_string(fired_json_out, r.symbol[..]);
+        fired_json_out.append(",\"barOpenTimeMs\":");
+        format(fired_json_out, pack.bar_open_time_ms);
+        fired_json_out.append(",\"pushed\":");
+        if pushed { fired_json_out.append("true"); } else { fired_json_out.append("false"); }
+        fired_json_out.append(",\"card\":");
+        fired_json_out.append(wire[..]);
+        fired_json_out.push('}');
+    }
+    fired_json_out.push(']');
+    fired_count
+}
+
+fn dispatch(
+    db: const kboot_orm::Db&,
+    hub: ktp_market::MarketHub&,
+    bridge: const ktp_kchat::KChatBridgeConfig&,
+    public_endpoint: const u8[:],
+    req: const kboot_http::RequestSync&,
+    resp: kboot_http::ResponseSync&,
+) {
+    cors_headers(resp);
+    if req.method[..] == "OPTIONS" {
+        kboot_http::resp_empty(resp, 204);
+        return;
+    }
+
+    let p = req.path[..];
+    let now = kboot_ddd::now_ms();
+
+    if p == "/health" || p == "/healthz" {
+        kboot_http::resp_json(resp, 200, "{\"status\":\"ok\",\"service\":\"ktrade-plugin-service\",\"pluginId\":\"kense.ktrade\"}");
+        return;
+    }
+
+    if p == "/v1/manifest" && req.method[..] == "GET" {
+        let m = kplugin::default_ktrade_manifest(public_endpoint);
+        var out: u8[>..] = [];
+        kplugin::encode_manifest_json(m, out);
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/market/bars?symbol=BTCUSDT&tf=1h&limit=240&live=0|1
+    if p == "/v1/market/bars" && req.method[..] == "GET" {
+        var sym: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym);
+        var tf: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf);
+        var lim_s: u8[>..] = []; let _ = kboot_http::req_query(req, "limit", lim_s);
+        var live_s: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_s);
+        let lim = ktp_kchat::parse_i64_simple(lim_s[..], 240);
+        let live_ov = parse_live_flag(live_s[..]);
+
+        var bars: kt_model::OHLCV[>..] = [];
+        var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, if sym.len > 0 { sym[..] } else { "BTCUSDT" }, if tf.len > 0 { tf[..] } else { "1h" }, lim, live_ov, bars, src) {
+            json_err(resp, 502, "market_unavailable", "Unable to fetch market bars");
+            return;
+        }
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":");
+        var norm_s: u8[..32] = "";
+        let _ = kplugin::normalize_symbol(if sym.len > 0 { sym[..] } else { "BTCUSDT" }, norm_s);
+        json::format_string(out, norm_s[..]);
+        out.append(",\"tf\":");
+        json::format_string(out, if tf.len > 0 { tf[..] } else { "1h" });
+        out.append(",\"sourceBadge\":");
+        json::format_string(out, src[..]);
+        out.append(",\"bars\":[");
+        for i in 0..bars.len {
+            if i > 0 { out.push(','); }
+            let b = bars[i];
+            out.append("{\"t\":"); format(out, b.time);
+            out.append(",\"o\":"); kt_format::format_fixed(out, b.open, 4);
+            out.append(",\"h\":"); kt_format::format_fixed(out, b.high, 4);
+            out.append(",\"l\":"); kt_format::format_fixed(out, b.low, 4);
+            out.append(",\"c\":"); kt_format::format_fixed(out, b.close, 4);
+            out.append(",\"v\":"); kt_format::format_fixed(out, b.volume, 2);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/market/quote?symbol=BTCUSDT&tf=1h
+    if p == "/v1/market/quote" && req.method[..] == "GET" {
+        var sym: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym);
+        var tf: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf);
+        var live_s: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_s);
+        let live_ov = parse_live_flag(live_s[..]);
+
+        var norm_s: u8[..32] = "";
+        if !kplugin::normalize_symbol(if sym.len > 0 { sym[..] } else { "BTCUSDT" }, norm_s) {
+            kplugin::copy_trunc_str32(norm_s, "BTCUSDT");
+        }
+        var norm_tf: u8[..16] = "";
+        kplugin::normalize_timeframe(if tf.len > 0 { tf[..] } else { "1h" }, norm_tf);
+
+        var bars: kt_model::OHLCV[>..] = [];
+        var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, norm_s[..], norm_tf[..], 120, live_ov, bars, src) {
+            json_err(resp, 502, "market_unavailable", "Unable to fetch quote");
+            return;
+        }
+        var pack = ktp_analysis::AnalysisFactPack { .. };
+        if !ktp_analysis::compute_fact_pack(norm_s[..], norm_tf[..], src[..], bars[..], pack) {
+            json_err(resp, 500, "analysis_failed", "Insufficient bars");
+            return;
+        }
+        var fp: u8[>..] = [];
+        ktp_analysis::format_fact_pack_json(pack, fp);
+        var card = kplugin::PluginCardEnvelope { .. };
+        ktp_analysis::build_ta_card(pack, "trade.quote", now, card);
+        var wire: u8[>..] = [];
+        let _ = kplugin::encode_card_envelope(card, wire);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"quote\":");
+        out.append(fp[..]);
+        out.append(",\"card\":");
+        out.append(wire[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/analyze/ta or /v1/analyze/ai
+    if (p == "/v1/analyze/ta" || p == "/v1/analyze/ai") && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+
+        var sym_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        var live_ov: i32 = -1;
+        if root {
+            let s, s_ok = json::as_string(json::member(root, "symbol"));
+            if s_ok && s.len > 0 { let _ = kplugin::normalize_symbol(s, sym_in); }
+            let t, t_ok = json::as_string(json::member(root, "tf"));
+            if t_ok && t.len > 0 { kplugin::normalize_timeframe(t, tf_in); }
+            let lv, lv_ok = json::as_bool(json::member(root, "live"));
+            if lv_ok { live_ov = if lv { 1 } else { 0 }; }
+        }
+
+        var bars: kt_model::OHLCV[>..] = [];
+        var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 240, live_ov, bars, src) {
+            json_err(resp, 502, "market_unavailable", "Unable to fetch bars");
+            return;
+        }
+        var pack = ktp_analysis::AnalysisFactPack { .. };
+        if !ktp_analysis::compute_fact_pack(sym_in[..], tf_in[..], src[..], bars[..], pack) {
+            json_err(resp, 500, "analysis_failed", "Insufficient bars");
+            return;
+        }
+        var fp: u8[>..] = [];
+        ktp_analysis::format_fact_pack_json(pack, fp);
+        var narr: u8[>..] = [];
+        ktp_analysis::build_ai_narrative(pack, narr);
+
+        var card = kplugin::PluginCardEnvelope { .. };
+        ktp_analysis::build_ta_card(pack, if p == "/v1/analyze/ai" { "trade.ai" } else { "trade.ta" }, now, card);
+        var wire: u8[>..] = [];
+        let _ = kplugin::encode_card_envelope(card, wire);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"facts\":");
+        out.append(fp[..]);
+        out.append(",\"narrative\":");
+        json::format_string(out, narr[..]);
+        out.append(",\"card\":");
+        out.append(wire[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/analyze/backtest
+    if p == "/v1/analyze/backtest" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected JSON body");
+            return;
+        }
+        var sym_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        var live_ov: i32 = -1;
+        let s, s_ok = json::as_string(json::member(root, "symbol"));
+        if s_ok && s.len > 0 { let _ = kplugin::normalize_symbol(s, sym_in); }
+        let t, t_ok = json::as_string(json::member(root, "tf"));
+        if t_ok && t.len > 0 { kplugin::normalize_timeframe(t, tf_in); }
+        let lv, lv_ok = json::as_bool(json::member(root, "live"));
+        if lv_ok { live_ov = if lv { 1 } else { 0 }; }
+
+        let sc_s, sc_ok = json::as_string(json::member(root, "script"));
+        let script_src = if sc_ok && sc_s.len > 0 { sc_s } else { DEFAULT_PINE_EMA_CROSS };
+        let st_s, st_ok = json::as_string(json::member(root, "strategyName"));
+        let strat_name = if st_ok && st_s.len > 0 { st_s } else { "EMA 9/21 Cross" };
+
+        var bars: kt_model::OHLCV[>..] = [];
+        var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 260, live_ov, bars, src) {
+            json_err(resp, 502, "market_unavailable", "Unable to fetch bars");
+            return;
+        }
+
+        var arena = kt_model::IndicatorArena { .. };
+        var inst = kt_model::IndicatorInstance { overlay: true, is_script: true, .. };
+        var rep = kt_script::BacktestReport { .. };
+        var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+        var inc: i64 = 0;
+        let diag = kt_script::run_pine_script_sandboxed(
+            script_src, bars[..], kt_script::PineLimits { .. }, inst, arena, rep, ins, inc
+        );
+        if !diag.ok {
+            var out: u8[>..] = [];
+            out.append("{\"ok\":false,\"code\":\"pine_error\",\"line\":");
+            format(out, diag.line_num);
+            out.append(",\"error\":");
+            json::format_string(out, diag.message[..]);
+            out.push('}');
+            kboot_http::resp_json(resp, 400, out[..]);
+            return;
+        }
+
+        var recipe_id: u8[>..] = [];
+        format(recipe_id, "pine_", now);
+        var card = kplugin::PluginCardEnvelope { .. };
+        ktp_analysis::build_backtest_card(sym_in[..], tf_in[..], src[..], strat_name, rep, recipe_id[..], now, card);
+        var rjson: u8[>..] = [];
+        kplugin::encode_trade_recipe_json(card.recipe, rjson);
+        let _ = ktp_store::save_recipe(db, recipe_id[..], sym_in[..], tf_in[..], rjson[..], script_src, now);
+
+        var wire: u8[>..] = [];
+        let _ = kplugin::encode_card_envelope(card, wire);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"recipeId\":");
+        json::format_string(out, recipe_id[..]);
+        out.append(",\"report\":{\"totalTrades\":"); format(out, rep.total_trades);
+        out.append(",\"winningTrades\":"); format(out, rep.wins);
+        out.append(",\"netPnlPct\":"); kt_format::format_fixed(out, rep.net_pnl_pct, 2);
+        out.append(",\"winRatePct\":"); kt_format::format_fixed(out, rep.win_rate_pct, 2);
+        out.append(",\"profitFactor\":"); kt_format::format_fixed(out, rep.profit_factor, 2);
+        out.append(",\"maxDrawdownPct\":"); kt_format::format_fixed(out, rep.max_drawdown_pct, 2);
+        out.append("},\"card\":");
+        out.append(wire[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/alerts | GET /v1/alerts | DELETE /v1/alerts/{id} | POST /v1/alerts/evaluate
+    if p == "/v1/alerts" && req.method[..] == "GET" {
+        var rules: ktp_alerts::AlertRule[>..] = [];
+        ktp_store::list_alerts(db, false, rules);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"alerts\":[");
+        for i in 0..rules.len {
+            if i > 0 { out.push(','); }
+            let r = rules[i];
+            out.append("{\"alertId\":"); json::format_string(out, r.alert_id[..]);
+            out.append(",\"symbol\":"); json::format_string(out, r.symbol[..]);
+            out.append(",\"tf\":"); json::format_string(out, r.timeframe[..]);
+            out.append(",\"condition\":"); json::format_string(out, ktp_alerts::cond_kind_label(r.cond_kind));
+            out.append(",\"threshold\":"); kt_format::format_fixed(out, r.threshold, 4);
+            out.append(",\"channelId\":"); json::format_string(out, r.channel_id[..]);
+            out.append(",\"channelType\":"); format(out, r.channel_type);
+            out.append(",\"active\":"); if r.active { out.append("true"); } else { out.append("false"); }
+            out.append(",\"lastFiredBarMs\":"); format(out, r.last_fired_bar_ms);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    if p == "/v1/alerts" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected JSON alert spec");
+            return;
+        }
+        let sym_s, sym_ok = json::as_string(json::member(root, "symbol"));
+        let cond_s, cond_ok = json::as_string(json::member(root, "condition"));
+        let thr_v, thr_ok = json::as_f64(json::member(root, "threshold"));
+        let ck = if cond_ok { ktp_alerts::parse_cond_kind(cond_s) } else { -1 };
+        if !sym_ok || !ktp_alerts::alert_cond_valid(ck) || !thr_ok {
+            json_err(resp, 400, "invalid_alert", "Require symbol, valid condition (above|below|rsi_above|rsi_below), and threshold");
+            return;
+        }
+        var rule = ktp_alerts::AlertRule {
+            cond_kind: ck,
+            threshold: thr_v,
+            active: true,
+            created_at_ms: now,
+            ..
+        };
+        if !kplugin::normalize_symbol(sym_s, rule.symbol) {
+            json_err(resp, 400, "invalid_symbol", "Invalid trading symbol");
+            return;
+        }
+        let tf_s, tf_ok = json::as_string(json::member(root, "tf"));
+        if tf_ok && tf_s.len > 0 { kplugin::normalize_timeframe(tf_s, rule.timeframe); }
+        let ch_s, ch_ok = json::as_string(json::member(root, "channelId"));
+        if ch_ok { kplugin::copy_trunc_str64(rule.channel_id, ch_s); }
+        let ct_v, ct_ok = json::as_i64(json::member(root, "channelType"));
+        if ct_ok && ktp_alerts::alert_channel_type_valid(ct_v as! i32) {
+            rule.channel_type = ct_v as! i32;
+        }
+        let aid_s, aid_ok = json::as_string(json::member(root, "alertId"));
+        if aid_ok && aid_s.len > 0 {
+            kplugin::copy_trunc_str48(rule.alert_id, aid_s);
+        } else {
+            var gen: u8[>..] = [];
+            format(gen, "al_", now);
+            kplugin::copy_trunc_str48(rule.alert_id, gen[..]);
+        }
+        if !ktp_store::upsert_alert(db, rule) {
+            json_err(resp, 500, "db_error", "Failed to save alert");
+            return;
+        }
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"alertId\":");
+        json::format_string(out, rule.alert_id[..]);
+        out.append(",\"symbol\":");
+        json::format_string(out, rule.symbol[..]);
+        out.append(",\"condition\":");
+        json::format_string(out, ktp_alerts::cond_kind_label(rule.cond_kind));
+        out.append(",\"threshold\":");
+        kt_format::format_fixed(out, rule.threshold, 4);
+        out.push('}');
+        kboot_http::resp_json(resp, 201, out[..]);
+        return;
+    }
+
+    if starts_with(p, "/v1/alerts/") && req.method[..] == "DELETE" {
+        let aid = p[11..];
+        if aid.len == 0 {
+            json_err(resp, 400, "invalid_alert_id", "Missing alertId");
+            return;
+        }
+        let _ = ktp_store::delete_alert(db, aid);
+        kboot_http::resp_json(resp, 200, "{\"ok\":true}");
+        return;
+    }
+
+    if p == "/v1/alerts/evaluate" && req.method[..] == "POST" {
+        var fired_json: u8[>..] = [];
+        let cnt = evaluate_all_alerts(db, hub, bridge, fired_json);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"firedCount\":");
+        format(out, cnt);
+        out.append(",\"fired\":");
+        out.append(fired_json[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/recipes & GET /v1/recipes/{id} (Cross-host KStudio <-> KChat recipe bridge)
+    if p == "/v1/recipes" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected recipe payload");
+            return;
+        }
+        var rec = kplugin::TradeRecipe { .. };
+        let rec_node = json::member(root, "recipe");
+        if rec_node {
+            if !kplugin::decode_recipe_node(rec_node, rec) {
+                json_err(resp, 400, "invalid_recipe", "Malformed trade recipe");
+                return;
+            }
+        } else if !kplugin::decode_recipe_node(root, rec) {
+            json_err(resp, 400, "invalid_recipe", "Malformed trade recipe");
+            return;
+        }
+        let ps, ps_ok = json::as_string(json::member(root, "pineSource"));
+        let rid_s, rid_ok = json::as_string(json::member(root, "recipeId"));
+        var rid: u8[>..] = [];
+        if rid_ok && rid_s.len > 0 { rid.append(rid_s); } else { format(rid, "rec_", now); }
+        var rjson: u8[>..] = [];
+        kplugin::encode_trade_recipe_json(rec, rjson);
+        if !ktp_store::save_recipe(db, rid[..], rec.symbol[..], rec.timeframe[..], rjson[..], if ps_ok { ps } else { "" }, now) {
+            json_err(resp, 500, "db_error", "Failed to persist recipe");
+            return;
+        }
+        var dl: u8[>..] = [];
+        kplugin::encode_trade_deeplink(rec, dl);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"recipeId\":");
+        json::format_string(out, rid[..]);
+        out.append(",\"deeplink\":");
+        json::format_string(out, dl[..]);
+        out.append(",\"recipe\":");
+        out.append(rjson[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 201, out[..]);
+        return;
+    }
+
+    if starts_with(p, "/v1/recipes/") && req.method[..] == "GET" {
+        let rid = p[12..];
+        var rjson: u8[>..] = [];
+        var pine: u8[>..] = [];
+        if !ktp_store::load_recipe(db, rid, rjson, pine) {
+            json_err(resp, 404, "not_found", "Recipe not found");
+            return;
+        }
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"recipeId\":");
+        json::format_string(out, rid);
+        out.append(",\"recipe\":");
+        out.append(rjson[..]);
+        out.append(",\"pineSource\":");
+        json::format_string(out, pine[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/share/to-kchat (KStudio / ktrade-cli -> publish kchat:card to KChat group or DM)
+    if p == "/v1/share/to-kchat" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected share payload");
+            return;
+        }
+        let target, t_ok = json::as_string(json::member(root, "targetId"));
+        if !t_ok || target.len == 0 {
+            json_err(resp, 400, "missing_target", "targetId is required");
+            return;
+        }
+        let ct_v, ct_ok = json::as_i64(json::member(root, "channelType"));
+        let ch_type: i32 = if ct_ok && ktp_alerts::alert_channel_type_valid(ct_v as! i32) { ct_v as! i32 } else { 2 };
+
+        var wire: u8[>..] = [];
+        let card_str, cs_ok = json::as_string(json::member(root, "cardJson"));
+        if cs_ok && card_str.len > 0 {
+            var chk = kplugin::PluginCardEnvelope { .. };
+            if !kplugin::decode_card_envelope(card_str, chk) {
+                json_err(resp, 400, "invalid_card", "cardJson failed PluginCardEnvelope validation");
+                return;
+            }
+            wire.append(card_str);
+        } else {
+            var sym_in: u8[..32] = "BTCUSDT";
+            var tf_in: u8[..16] = "1h";
+            let s, s_ok = json::as_string(json::member(root, "symbol"));
+            if s_ok && s.len > 0 { let _ = kplugin::normalize_symbol(s, sym_in); }
+            let tf, tf_ok = json::as_string(json::member(root, "tf"));
+            if tf_ok && tf.len > 0 { kplugin::normalize_timeframe(tf, tf_in); }
+            var bars: kt_model::OHLCV[>..] = [];
+            var src: u8[>..] = [];
+            if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 240, -1, bars, src) {
+                json_err(resp, 502, "market_unavailable", "Unable to fetch bars");
+                return;
+            }
+            let pine_s, pine_ok = json::as_string(json::member(root, "pineSource"));
+            var card = kplugin::PluginCardEnvelope { .. };
+            if pine_ok && pine_s.len > 0 {
+                var arena = kt_model::IndicatorArena { .. };
+                var inst = kt_model::IndicatorInstance { overlay: true, is_script: true, .. };
+                var rep = kt_script::BacktestReport { .. };
+                var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+                var inc: i64 = 0;
+                let diag = kt_script::run_pine_script_sandboxed(pine_s, bars[..], kt_script::PineLimits { .. }, inst, arena, rep, ins, inc);
+                if !diag.ok {
+                    json_err(resp, 400, "pine_error", diag.message[..]);
+                    return;
+                }
+                var rid: u8[>..] = [];
+                format(rid, "kstudio_", now);
+                let title_s, title_ok = json::as_string(json::member(root, "title"));
+                ktp_analysis::build_backtest_card(sym_in[..], tf_in[..], src[..], if title_ok && title_s.len > 0 { title_s } else { "KStudio Strategy" }, rep, rid[..], now, card);
+                var rjson: u8[>..] = [];
+                kplugin::encode_trade_recipe_json(card.recipe, rjson);
+                let _ = ktp_store::save_recipe(db, rid[..], sym_in[..], tf_in[..], rjson[..], pine_s, now);
+            } else {
+                var pack = ktp_analysis::AnalysisFactPack { .. };
+                if !ktp_analysis::compute_fact_pack(sym_in[..], tf_in[..], src[..], bars[..], pack) {
+                    json_err(resp, 500, "analysis_failed", "Insufficient bars");
+                    return;
+                }
+                ktp_analysis::build_ta_card(pack, "trade.chart", now, card);
+            }
+            let _ = kplugin::encode_card_envelope(card, wire);
+        }
+
+        // Allow per-request override of appKey/appSecret/apiPort for multi-workspace & E2E
+        var eff_bridge = bridge;
+        let ak, ak_ok = json::as_string(json::member(root, "appKey"));
+        if ak_ok && ak.len > 0 { kplugin::copy_trunc_str64(eff_bridge.app_key, ak); }
+        let asec, asec_ok = json::as_string(json::member(root, "appSecret"));
+        if asec_ok && asec.len > 0 { kplugin::copy_trunc_str128(eff_bridge.app_secret, asec); }
+        let ap, ap_ok = json::as_i64(json::member(root, "apiPort"));
+        if ap_ok && ap > 0 && ap <= 65535 { eff_bridge.api_port = ap as! i32; }
+
+        var kresp: u8[>..] = [];
+        let pushed = ktp_kchat::send_card_to_kchat(eff_bridge, target, ch_type, wire[..], kresp);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"pushed\":");
+        if pushed { out.append("true"); } else { out.append("false"); }
+        out.append(",\"kchatResponse\":");
+        json::format_string(out, kresp[..]);
+        out.append(",\"card\":");
+        out.append(wire[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/events (Async event webhook from KChat plugin broker for slash commands & cashtags)
+    if p == "/v1/events" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = [];
+        var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected event payload");
+            return;
+        }
+        let text, t_ok = json::as_string(json::member(root, "text"));
+        let target_id, tid_ok = json::as_string(json::member(root, "targetId"));
+        let ct_v, ct_ok = json::as_i64(json::member(root, "channelType"));
+        let ch_type: i32 = if ct_ok && ktp_alerts::alert_channel_type_valid(ct_v as! i32) { ct_v as! i32 } else { 2 };
+        let auto_push, ap_ok = json::as_bool(json::member(root, "autoPush"));
+        let should_push = ap_ok && auto_push && tid_ok && target_id.len > 0;
+
+        if !t_ok || text.len == 0 {
+            kboot_http::resp_json(resp, 200, "{\"ok\":true,\"handled\":false,\"cards\":[]}");
+            return;
+        }
+
+        var cards_json: u8[>..] = [];
+        cards_json.push('[');
+        var card_count: i64 = 0;
+
+        var cmd = kplugin::SlashTradeCmd { .. };
+        if kplugin::parse_slash_trade_cmd(text, cmd) {
+            if cmd.kind == kplugin::CMD_ALERT {
+                let ck = ktp_alerts::parse_cond_kind(cmd.arg1[..]);
+                let thr, tok = parse_f64_simple(cmd.arg2[..]);
+                if ktp_alerts::alert_cond_valid(ck) && tok {
+                    var rule = ktp_alerts::AlertRule {
+                        cond_kind: ck,
+                        threshold: thr,
+                        channel_type: ch_type,
+                        active: true,
+                        created_at_ms: now,
+                        ..
+                    };
+                    var aid: u8[>..] = []; format(aid, "al_", now);
+                    kplugin::copy_trunc_str48(rule.alert_id, aid[..]);
+                    kplugin::copy_trunc_str32(rule.symbol, cmd.symbol[..]);
+                    kplugin::copy_trunc_str16(rule.timeframe, cmd.timeframe[..]);
+                    if tid_ok { kplugin::copy_trunc_str64(rule.channel_id, target_id); }
+                    let _ = ktp_store::upsert_alert(db, rule);
+
+                    var card = kplugin::PluginCardEnvelope { .. };
+                    ktp_analysis::build_alert_card(rule, thr, "ALERT ARMED", now, card);
+                    kplugin::copy_trunc_str96(card.title, str("Alert Created: ", rule.symbol[..], " ", ktp_alerts::cond_kind_label(ck)));
+                    var wire: u8[>..] = [];
+                    let _ = kplugin::encode_card_envelope(card, wire);
+                    cards_json.append(wire[..]);
+                    card_count += 1;
+                    if should_push {
+                        var kr: u8[>..] = [];
+                        let _ = ktp_kchat::send_card_to_kchat(bridge, target_id, ch_type, wire[..], kr);
+                    }
+                }
+            } else if cmd.kind == kplugin::CMD_BACKTEST {
+                var bars: kt_model::OHLCV[>..] = [];
+                var src: u8[>..] = [];
+                if ktp_market::hub_fetch_bars(hub, cmd.symbol[..], cmd.timeframe[..], 260, -1, bars, src) {
+                    var arena = kt_model::IndicatorArena { .. };
+                    var inst = kt_model::IndicatorInstance { overlay: true, is_script: true, .. };
+                    var rep = kt_script::BacktestReport { .. };
+                    var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+                    var inc: i64 = 0;
+                    let diag = kt_script::run_pine_script_sandboxed(DEFAULT_PINE_EMA_CROSS, bars[..], kt_script::PineLimits { .. }, inst, arena, rep, ins, inc);
+                    if diag.ok {
+                        var rid: u8[>..] = []; format(rid, "pine_", now);
+                        var card = kplugin::PluginCardEnvelope { .. };
+                        ktp_analysis::build_backtest_card(cmd.symbol[..], cmd.timeframe[..], src[..], "EMA 9/21 Cross", rep, rid[..], now, card);
+                        var rjson: u8[>..] = [];
+                        kplugin::encode_trade_recipe_json(card.recipe, rjson);
+                        let _ = ktp_store::save_recipe(db, rid[..], cmd.symbol[..], cmd.timeframe[..], rjson[..], DEFAULT_PINE_EMA_CROSS, now);
+                        var wire: u8[>..] = [];
+                        let _ = kplugin::encode_card_envelope(card, wire);
+                        cards_json.append(wire[..]);
+                        card_count += 1;
+                        if should_push {
+                            var kr: u8[>..] = [];
+                            let _ = ktp_kchat::send_card_to_kchat(bridge, target_id, ch_type, wire[..], kr);
+                        }
+                    }
+                }
+            } else if cmd.kind != kplugin::CMD_NONE && cmd.kind != kplugin::CMD_HELP {
+                var bars: kt_model::OHLCV[>..] = [];
+                var src: u8[>..] = [];
+                let qsym = if cmd.kind == kplugin::CMD_SCAN { "BTCUSDT" } else { cmd.symbol[..] };
+                if ktp_market::hub_fetch_bars(hub, qsym, cmd.timeframe[..], 240, -1, bars, src) {
+                    var pack = ktp_analysis::AnalysisFactPack { .. };
+                    if ktp_analysis::compute_fact_pack(qsym, cmd.timeframe[..], src[..], bars[..], pack) {
+                        let ctype = if cmd.kind == kplugin::CMD_CHART { "trade.chart" }
+                                    else if cmd.kind == kplugin::CMD_QUOTE { "trade.quote" }
+                                    else if cmd.kind == kplugin::CMD_ANALYZE { "trade.ai" }
+                                    else { "trade.ta" };
+                        var card = kplugin::PluginCardEnvelope { .. };
+                        ktp_analysis::build_ta_card(pack, ctype, now, card);
+                        var wire: u8[>..] = [];
+                        let _ = kplugin::encode_card_envelope(card, wire);
+                        cards_json.append(wire[..]);
+                        card_count += 1;
+                        if should_push {
+                            var kr: u8[>..] = [];
+                            let _ = ktp_kchat::send_card_to_kchat(bridge, target_id, ch_type, wire[..], kr);
+                        }
+                    }
+                }
+            }
+        } else {
+            var tags = kplugin::CashtagList { .. };
+            let tc = kplugin::extract_cashtags(text, tags);
+            for i in 0..tc {
+                var bars: kt_model::OHLCV[>..] = [];
+                var src: u8[>..] = [];
+                if ktp_market::hub_fetch_bars(hub, tags.symbols[i][..], "1h", 120, -1, bars, src) {
+                    var pack = ktp_analysis::AnalysisFactPack { .. };
+                    if ktp_analysis::compute_fact_pack(tags.symbols[i][..], "1h", src[..], bars[..], pack) {
+                        var card = kplugin::PluginCardEnvelope { .. };
+                        ktp_analysis::build_ta_card(pack, "trade.quote", now, card);
+                        var wire: u8[>..] = [];
+                        let _ = kplugin::encode_card_envelope(card, wire);
+                        if card_count > 0 { cards_json.push(','); }
+                        cards_json.append(wire[..]);
+                        card_count += 1;
+                        if should_push {
+                            var kr: u8[>..] = [];
+                            let _ = ktp_kchat::send_card_to_kchat(bridge, target_id, ch_type, wire[..], kr);
+                        }
+                    }
+                }
+            }
+        }
+
+        cards_json.push(']');
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"handled\":");
+        if card_count > 0 { out.append("true"); } else { out.append("false"); }
+        out.append(",\"cards\":");
+        out.append(cards_json[..]);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    json_err(resp, 404, "not_found", "Unknown endpoint");
+}
