@@ -72,6 +72,8 @@ fn main() {
     let c_risk      = kcli::ensure_command_path(app, "risk", "Compute formally verified position sizing, liquidation & portfolio VaR");
     let c_scan      = kcli::ensure_command_path(app, "scan", "Run cross-market multi-factor screener & 5-TF MTF confluence");
     let c_paper     = kcli::ensure_command_path(app, "paper", "Inspect or simulate local Paper OMS bracket order & journal");
+    let c_options   = kcli::ensure_command_path(app, "options", "Fetch Deribit options IV smile, 25D skew, Max Pain & Dealer GEX");
+    let c_fa        = kcli::ensure_command_path(app, "fa", "Fetch SEC EDGAR XBRL fundamentals & US Treasury yield curve");
     let c_share    = kcli::ensure_command_path(app, "share", "Share chart/backtest card to KChat [--confirm]");
 
     var ctx = kcli::Context { .. };
@@ -233,6 +235,40 @@ fn main() {
         out.append("{\"ok\":"); out.append(if oid > 0 { "true" } else { "false" });
         out.append(",\"orderId\":"); format(out, oid);
         out.append(",\"account\":"); out.append(jout[..]);
+        out.append("}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_options {
+        var surf = kt_options::OptionSurfaceSummary { .. };
+        var osrc: u8[>..] = [];
+        kt_data::load_option_surface(sym[..], 85000.0, 0.56, false, kboot_ddd::now_ms(), surf, osrc);
+        out.append("{\"ok\":true,\"underlying\":"); json::format_string(out, surf.underlying[..]);
+        out.append(",\"source\":"); json::format_string(out, osrc[..]);
+        out.append(",\"atmIvPct\":"); kt_format::format_fixed(out, surf.atm_iv * 100.0, 2);
+        out.append(",\"skew25dPct\":"); kt_format::format_fixed(out, surf.skew_25d, 2);
+        out.append(",\"maxPain\":"); kt_format::format_fixed(out, surf.max_pain, 2);
+        out.append(",\"zeroGammaFlip\":"); kt_format::format_fixed(out, surf.zero_gamma_flip, 2);
+        out.append(",\"totalNetGexUsd\":"); kt_format::format_fixed(out, surf.total_net_gex, 2);
+        out.append("}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_fa {
+        let qsym: const u8[:] = if opts.symbol.len > 0 { sym[..] } else { "NVDA" };
+        var fa = kt_data::FundamentalSnapshot { .. };
+        kt_data::load_fundamentals_with_fallback(qsym, 140.0, false, fa);
+        var yc = kt_data::YieldCurveSnapshot { .. };
+        kt_data::load_treasury_yield_curve(false, yc);
+        out.append("{\"ok\":true,\"valid\":"); out.append(if fa.valid { "true" } else { "false" });
+        out.append(",\"symbol\":"); json::format_string(out, fa.symbol[..]);
+        out.append(",\"source\":"); json::format_string(out, fa.source_label[..]);
+        out.append(",\"ttmRevenueB\":"); kt_format::format_fixed(out, fa.ttm_revenue_b, 2);
+        out.append(",\"peRatio\":"); kt_format::format_fixed(out, fa.pe_ratio, 2);
+        out.append(",\"fcfYieldPct\":"); kt_format::format_fixed(out, fa.fcf_yield_pct, 2);
+        out.append(",\"yieldRegime\":"); json::format_string(out, yc.regime[..]);
         out.append("}\n");
         write_stdout(out[..]);
         return;

@@ -1462,5 +1462,273 @@ fn dispatch(
         return;
     }
 
+    // ── P4 Institutional Endpoints: Options GEX, SEC XBRL FA, Seasonality, Stat-Arb, Stress Test & Generalized Pine Optimizer ──
+
+    // GET /v1/options/surface?currency=BTC&symbol=BTCUSDT&live=0|1
+    if p == "/v1/options/surface" && req.method[..] == "GET" {
+        var ccy_q: u8[>..] = []; let _ = kboot_http::req_query(req, "currency", ccy_q);
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        let qsym: const u8[:] = if sym_q.len > 0 { sym_q[..] } else if ccy_q.len > 0 { ccy_q[..] } else { "BTC" };
+        let live_ov = parse_live_flag(live_q[..]);
+        let use_live = if live_ov == 1 { true } else if live_ov == 0 { false } else { hub.default_live };
+        var spot_hint: f64 = if qsym == "ETH" || starts_with(qsym, "ETH") { 2500.0 } else { 85000.0 };
+        var bars: kt_model::OHLCV[>..] = []; var bsrc: u8[>..] = [];
+        let ref_sym: const u8[:] = if qsym == "BTC" { "BTCUSDT" } else if qsym == "ETH" { "ETHUSDT" } else { qsym };
+        if ktp_market::hub_fetch_bars(hub, ref_sym, "1h", 30, live_ov, bars, bsrc) && bars.len > 0 {
+            spot_hint = bars[bars.len - 1].close;
+        }
+        var surf = kt_options::OptionSurfaceSummary { .. };
+        var osrc: u8[>..] = [];
+        kt_data::load_option_surface(qsym, spot_hint, 0.56, use_live, now, surf, osrc);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"underlying\":"); json::format_string(out, surf.underlying[..]);
+        out.append(",\"source\":"); json::format_string(out, osrc[..]);
+        out.append(",\"contractCount\":"); format(out, surf.contract_count);
+        out.append(",\"spot\":"); kt_format::format_fixed(out, surf.spot, 2);
+        out.append(",\"dvol\":"); kt_format::format_fixed(out, surf.dvol, 2);
+        out.append(",\"atmIvPct\":"); kt_format::format_fixed(out, surf.atm_iv * 100.0, 2);
+        out.append(",\"skew25dPct\":"); kt_format::format_fixed(out, surf.skew_25d, 2);
+        out.append(",\"putCallOiRatio\":"); kt_format::format_fixed(out, surf.put_call_oi_rat, 3);
+        out.append(",\"maxPain\":"); kt_format::format_fixed(out, surf.max_pain, 2);
+        out.append(",\"zeroGammaFlip\":"); kt_format::format_fixed(out, surf.zero_gamma_flip, 2);
+        out.append(",\"totalNetGexUsd\":"); kt_format::format_fixed(out, surf.total_net_gex, 2);
+        out.append(",\"strikes\":[");
+        let show_n = min(surf.rows.len, 32);
+        for i in 0..show_n {
+            if i > 0 { out.push(','); }
+            let r = surf.rows[i];
+            out.append("{\"strike\":"); kt_format::format_fixed(out, r.strike, 2);
+            out.append(",\"callOi\":"); kt_format::format_fixed(out, r.call_oi, 2);
+            out.append(",\"putOi\":"); kt_format::format_fixed(out, r.put_oi, 2);
+            out.append(",\"callIvPct\":"); kt_format::format_fixed(out, r.call_iv * 100.0, 2);
+            out.append(",\"putIvPct\":"); kt_format::format_fixed(out, r.put_iv * 100.0, 2);
+            out.append(",\"netGexUsd\":"); kt_format::format_fixed(out, r.net_gex_usd, 2);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/fundamentals?symbol=NVDA&live=0|1
+    if p == "/v1/fundamentals" && req.method[..] == "GET" {
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        var sym_in: u8[..32] = "NVDA";
+        if sym_q.len > 0 { let _ = kplugin::normalize_symbol(sym_q[..], sym_in); }
+        let live_ov = parse_live_flag(live_q[..]);
+        let use_live = if live_ov == 1 { true } else if live_ov == 0 { false } else { hub.default_live };
+        var px_hint: f64 = 140.0;
+        var bars: kt_model::OHLCV[>..] = []; var bsrc: u8[>..] = [];
+        if ktp_market::hub_fetch_bars(hub, sym_in[..], "1D", 30, live_ov, bars, bsrc) && bars.len > 0 {
+            px_hint = bars[bars.len - 1].close;
+        }
+        var fa = kt_data::FundamentalSnapshot { .. };
+        kt_data::load_fundamentals_with_fallback(sym_in[..], px_hint, use_live, fa);
+        var yc = kt_data::YieldCurveSnapshot { .. };
+        kt_data::load_treasury_yield_curve(use_live, yc);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"valid\":"); out.append(if fa.valid { "true" } else { "false" });
+        out.append(",\"symbol\":"); json::format_string(out, fa.symbol[..]);
+        out.append(",\"cik\":"); json::format_string(out, fa.cik[..]);
+        out.append(",\"source\":"); json::format_string(out, fa.source_label[..]);
+        out.append(",\"price\":"); kt_format::format_fixed(out, fa.price, 2);
+        out.append(",\"ttmRevenueB\":"); kt_format::format_fixed(out, fa.ttm_revenue_b, 3);
+        out.append(",\"ttmNetIncomeB\":"); kt_format::format_fixed(out, fa.ttm_net_inc_b, 3);
+        out.append(",\"ttmFcfB\":"); kt_format::format_fixed(out, fa.ttm_fcf_b, 3);
+        out.append(",\"revYoyPct\":"); kt_format::format_fixed(out, fa.rev_yoy_pct, 2);
+        out.append(",\"netMarginPct\":"); kt_format::format_fixed(out, fa.net_margin_pct, 2);
+        out.append(",\"peRatio\":"); kt_format::format_fixed(out, fa.pe_ratio, 2);
+        out.append(",\"psRatio\":"); kt_format::format_fixed(out, fa.ps_ratio, 2);
+        out.append(",\"fcfYieldPct\":"); kt_format::format_fixed(out, fa.fcf_yield_pct, 2);
+        out.append(",\"netCashB\":"); kt_format::format_fixed(out, fa.net_cash_b, 3);
+        out.append(",\"quarters\":[");
+        for i in 0..fa.quarter_count {
+            if i > 0 { out.push(','); }
+            let q = fa.quarters[i];
+            out.append("{\"end\":"); json::format_string(out, q.end_date[..]);
+            out.append(",\"revM\":"); kt_format::format_fixed(out, q.revenue_m, 1);
+            out.append(",\"niM\":"); kt_format::format_fixed(out, q.net_income_m, 1);
+            out.append(",\"fcfM\":"); kt_format::format_fixed(out, q.fcf_m, 1);
+            out.push('}');
+        }
+        out.append("],\"yieldCurve\":{\"source\":"); json::format_string(out, yc.source_label[..]);
+        out.append(",\"asOf\":"); json::format_string(out, yc.as_of[..]);
+        out.append(",\"regime\":"); json::format_string(out, yc.regime[..]);
+        out.append(",\"spreadBps\":"); kt_format::format_fixed(out, yc.spread_long_short_bps, 1);
+        out.append(",\"points\":[");
+        for i in 0..yc.count {
+            if i > 0 { out.push(','); }
+            out.append("{\"label\":"); json::format_string(out, yc.points[i].label[..]);
+            out.append(",\"ratePct\":"); kt_format::format_fixed(out, yc.points[i].rate_pct, 3);
+            out.push('}');
+        }
+        out.append("]}}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/analytics/seasonality?symbol=BTCUSDT&tf=1D&live=0|1
+    if p == "/v1/analytics/seasonality" && req.method[..] == "GET" {
+        var sym_q: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym_q);
+        var tf_q: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        var sym_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1D";
+        if sym_q.len > 0 { let _ = kplugin::normalize_symbol(sym_q[..], sym_in); }
+        if tf_q.len > 0 { kplugin::normalize_timeframe(tf_q[..], tf_in); }
+        var bars: kt_model::OHLCV[>..] = []; var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 365, parse_live_flag(live_q[..]), bars, src) {
+            kt_data::generate_fixture_bars(sym_in[..], tf_in[..], 365, bars);
+            src.clear(); src.append("DEMO FIXTURE");
+        }
+        let sea = kt_analytics::compute_seasonality(bars[..]);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, sym_in[..]);
+        out.append(",\"source\":"); json::format_string(out, src[..]);
+        out.append(",\"samples\":"); format(out, sea.total_samples);
+        out.append(",\"months\":[");
+        for i in 0..12 {
+            if i > 0 { out.push(','); }
+            out.append("{\"month\":"); format(out, i + 1);
+            out.append(",\"count\":"); format(out, sea.months[i].count);
+            out.append(",\"avgRetPct\":"); kt_format::format_fixed(out, sea.months[i].avg_ret_pct, 3);
+            out.append(",\"winRatePct\":"); kt_format::format_fixed(out, sea.months[i].win_rate_pct, 1);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/analytics/statarb?lhs=ETHUSDT&rhs=BTCUSDT&tf=1h&live=0|1
+    if p == "/v1/analytics/statarb" && req.method[..] == "GET" {
+        var lhs_q: u8[>..] = []; let _ = kboot_http::req_query(req, "lhs", lhs_q);
+        var rhs_q: u8[>..] = []; let _ = kboot_http::req_query(req, "rhs", rhs_q);
+        var tf_q: u8[>..] = []; let _ = kboot_http::req_query(req, "tf", tf_q);
+        var live_q: u8[>..] = []; let _ = kboot_http::req_query(req, "live", live_q);
+        var lhs_in: u8[..32] = "ETHUSDT";
+        var rhs_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        if lhs_q.len > 0 { let _ = kplugin::normalize_symbol(lhs_q[..], lhs_in); }
+        if rhs_q.len > 0 { let _ = kplugin::normalize_symbol(rhs_q[..], rhs_in); }
+        if tf_q.len > 0 { kplugin::normalize_timeframe(tf_q[..], tf_in); }
+        let lv = parse_live_flag(live_q[..]);
+        var ba: kt_model::OHLCV[>..] = []; var sa: u8[>..] = [];
+        var bb: kt_model::OHLCV[>..] = []; var sb: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, lhs_in[..], tf_in[..], 240, lv, ba, sa) ||
+           !ktp_market::hub_fetch_bars(hub, rhs_in[..], tf_in[..], 240, lv, bb, sb) {
+            json_err(resp, 502, "statarb_unavailable", "Unable to fetch both pair legs");
+            return;
+        }
+        let arb = kt_analytics::compute_stat_arb_report(ba[..], bb[..]);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"lhs\":"); json::format_string(out, lhs_in[..]);
+        out.append(",\"rhs\":"); json::format_string(out, rhs_in[..]);
+        out.append(",\"lhsSource\":"); json::format_string(out, sa[..]);
+        out.append(",\"rhsSource\":"); json::format_string(out, sb[..]);
+        out.append(",\"sampleLen\":"); format(out, arb.sample_len);
+        out.append(",\"hedgeBeta\":"); kt_format::format_fixed(out, arb.hedge_beta, 4);
+        out.append(",\"currentZscore\":"); kt_format::format_fixed(out, arb.current_zscore, 3);
+        out.append(",\"ar1Phi\":"); kt_format::format_fixed(out, arb.ar1_phi, 4);
+        out.append(",\"halfLifeBars\":"); kt_format::format_fixed(out, arb.half_life_bars, 2);
+        out.append(",\"isMeanReverting\":"); out.append(if arb.is_mean_reverting { "true" } else { "false" });
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/risk/stress-test (4 Black-Swan shocks)
+    if p == "/v1/risk/stress-test" && req.method[..] == "POST" {
+        var eq: f64 = 10000.0;
+        var cw: f64 = 0.70;
+        var ew: f64 = 0.30;
+        var lev: f64 = 2.0;
+        var bvar: f64 = 4.0;
+        var cb_dd: f64 = 15.0;
+        if req.body.len > 0 {
+            var nodes: json::Node[>..] = []; var decoded: u8[>..] = [];
+            let root, _ = json::parse(req.body[..], nodes, decoded);
+            if root {
+                let v1, o1 = json::as_f64(json::member(root, "equityUsd")); if o1 && v1 > 0.0 { eq = v1; }
+                let v2, o2 = json::as_f64(json::member(root, "cryptoWeight")); if o2 { cw = v2; }
+                let v3, o3 = json::as_f64(json::member(root, "equityWeight")); if o3 { ew = v3; }
+                let v4, o4 = json::as_f64(json::member(root, "leverage")); if o4 { lev = v4; }
+                let v5, o5 = json::as_f64(json::member(root, "baseVar99Pct")); if o5 { bvar = v5; }
+                let v6, o6 = json::as_f64(json::member(root, "cbMaxDdPct")); if o6 { cb_dd = v6; }
+            }
+        }
+        var res: kt_risk::StressScenarioResult[4] = [kt_risk::StressScenarioResult { .. }; 4];
+        kt_risk::run_stress_scenarios(eq, cw, ew, lev, bvar, cb_dd, res);
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"equityUsd\":"); kt_format::format_fixed(out, eq, 2);
+        out.append(",\"scenarios\":[");
+        for i in 0..4 {
+            if i > 0 { out.push(','); }
+            out.append("{\"name\":"); json::format_string(out, res[i].name[..]);
+            out.append(",\"shockPnlPct\":"); kt_format::format_fixed(out, res[i].shock_pnl_pct, 2);
+            out.append(",\"shockPnlUsd\":"); kt_format::format_fixed(out, res[i].shock_pnl_usd, 2);
+            out.append(",\"stressedVar99Pct\":"); kt_format::format_fixed(out, res[i].stressed_var99_pct, 2);
+            out.append(",\"breachesCb\":"); out.append(if res[i].breaches_cb { "true" } else { "false" });
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // POST /v1/backtest/optimize-pine (Generalized Pine v2 2D param sensitivity plateau + rolling WFO)
+    if p == "/v1/backtest/optimize-pine" && req.method[..] == "POST" {
+        var nodes: json::Node[>..] = []; var decoded: u8[>..] = [];
+        let root, _ = json::parse(req.body[..], nodes, decoded);
+        guard root else {
+            json_err(resp, 400, "invalid_json", "Expected JSON body with pineSource");
+            return;
+        }
+        let pine_s, pok = json::as_string(json::member(root, "pineSource"));
+        if !pok || pine_s.len == 0 {
+            json_err(resp, 400, "missing_pine", "pineSource with >= 2 input.int/input.float declarations is required");
+            return;
+        }
+        var sym_in: u8[..32] = "BTCUSDT";
+        var tf_in: u8[..16] = "1h";
+        let s, sok = json::as_string(json::member(root, "symbol")); if sok && s.len > 0 { let _ = kplugin::normalize_symbol(s, sym_in); }
+        let t, tok = json::as_string(json::member(root, "tf")); if tok && t.len > 0 { kplugin::normalize_timeframe(t, tf_in); }
+        var live_ov: i32 = 0;
+        let lv, lvok = json::as_bool(json::member(root, "live")); if lvok { live_ov = if lv { 1 } else { 0 }; }
+        var bars: kt_model::OHLCV[>..] = []; var src: u8[>..] = [];
+        if !ktp_market::hub_fetch_bars(hub, sym_in[..], tf_in[..], 360, live_ov, bars, src) {
+            kt_data::generate_fixture_bars(sym_in[..], tf_in[..], 360, bars);
+            src.clear(); src.append("DEMO FIXTURE");
+        }
+        let cfg = kt_backtest::BacktestConfig { initial_capital: 10000.0, taker_fee_bps: 5.0, slippage_bps: 2.0, .. };
+        var grid = kt_backtest::ParamGrid2D { .. };
+        if !kt_backtest::run_pine_param_grid_2d(pine_s, bars[..], cfg, grid) {
+            json_err(resp, 400, "pine_optimize_failed", "Pine script invalid or declares fewer than 2 input.int/input.float parameters");
+            return;
+        }
+        var wfo = kt_backtest::WalkForwardReport { .. };
+        let _ = kt_backtest::run_pine_walk_forward(pine_s, bars[..], 3, 70, cfg, wfo);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, sym_in[..]);
+        out.append(",\"source\":"); json::format_string(out, src[..]);
+        out.append(",\"rows\":"); format(out, grid.rows);
+        out.append(",\"cols\":"); format(out, grid.cols);
+        out.append(",\"bestP1\":"); format(out, grid.p1_vals[grid.best_r]);
+        out.append(",\"bestP2\":"); format(out, grid.p2_vals[grid.best_c]);
+        out.append(",\"bestSharpe\":"); kt_format::format_fixed(out, grid.best_sharpe, 3);
+        out.append(",\"plateauScore\":"); kt_format::format_fixed(out, grid.plateau_score, 3);
+        out.append(",\"wfoFolds\":"); format(out, wfo.folds.len);
+        out.append(",\"wfoOosPnlPct\":"); kt_format::format_fixed(out, wfo.oos_net_pnl_pct, 2);
+        out.append(",\"wfoEff\":"); kt_format::format_fixed(out, wfo.wfe_ratio, 3);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
     json_err(resp, 404, "not_found", "Unknown endpoint");
 }
