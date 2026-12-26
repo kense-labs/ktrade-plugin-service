@@ -6,6 +6,7 @@ import kcli;
 import kboot_ddd;
 import kboot_http;
 import ktrade_core;
+import ktrade_data;
 import kense_plugin_protocol;
 import src.domain.alert_rules;
 import src.domain.analysis_summary;
@@ -64,6 +65,8 @@ fn main() {
     let c_quote    = kcli::ensure_command_path(app, "quote", "Fetch deterministic quote & indicator summary");
     let c_ta       = kcli::ensure_command_path(app, "ta", "Run 78-indicator technical analysis + card envelope");
     let c_backtest = kcli::ensure_command_path(app, "backtest", "Run sandboxed Pine strategy backtest");
+    let c_orderflow = kcli::ensure_command_path(app, "orderflow", "Fetch live L2 orderbook, OBI, liquidity walls & tape delta");
+    let c_deriv     = kcli::ensure_command_path(app, "derivatives", "Fetch live perp Funding Rate, Open Interest & Basis");
     let c_share    = kcli::ensure_command_path(app, "share", "Share chart/backtest card to KChat [--confirm]");
 
     var ctx = kcli::Context { .. };
@@ -104,6 +107,45 @@ fn main() {
         let m = kplugin::default_ktrade_manifest("http://127.0.0.1:9010");
         kplugin::encode_manifest_json(m, out);
         out.push('\n');
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_orderflow {
+        var ob = kt_orderflow::OrderBookL2 { .. };
+        var ob_src: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !kt_data::fetch_live_orderbook(sym[..], ob, ob_src, err) {
+            write_stderr("{\"ok\":false,\"error\":\"orderflow_unavailable\"}\n");
+            exit(1);
+        }
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, sym[..]);
+        out.append(",\"source\":"); json::format_string(out, ob_src[..]);
+        out.append(",\"bestBid\":"); kt_format::format_fixed(out, kt_orderflow::ob_best_bid(ob), 4);
+        out.append(",\"bestAsk\":"); kt_format::format_fixed(out, kt_orderflow::ob_best_ask(ob), 4);
+        out.append(",\"spreadBps\":"); kt_format::format_fixed(out, kt_orderflow::ob_spread_bps(ob), 3);
+        out.append(",\"imbalanceTop10\":"); kt_format::format_fixed(out, kt_orderflow::ob_imbalance(ob, 10), 4);
+        out.append("}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
+    if inv.command == c_deriv {
+        let qsym: const u8[:] = if opts.symbol.len > 0 { opts.symbol[..] } else { "BTC-PERP" };
+        var snap = kt_model::DerivativePoint { .. };
+        var hist: kt_model::DerivativePoint[>..] = [];
+        var src: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !kt_data::fetch_derivatives_snapshot(qsym, snap, hist, src, err) {
+            write_stderr("{\"ok\":false,\"error\":\"derivatives_unavailable\"}\n");
+            exit(1);
+        }
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, qsym);
+        out.append(",\"source\":"); json::format_string(out, src[..]);
+        out.append(",\"fundingRate\":"); kt_format::format_fixed(out, snap.funding_rate, 8);
+        out.append(",\"openInterest\":"); kt_format::format_fixed(out, snap.open_interest, 4);
+        out.append(",\"basisBps\":"); kt_format::format_fixed(out, snap.basis_bps, 3);
+        out.append("}\n");
         write_stdout(out[..]);
         return;
     }

@@ -7,6 +7,7 @@ import kboot_ddd;
 import kboot_http;
 import kboot_orm;
 import ktrade_core;
+import ktrade_data;
 import kense_plugin_protocol;
 import src.domain.alert_rules;
 import src.domain.analysis_summary;
@@ -198,6 +199,8 @@ fn dispatch(
             out.append(",\"l\":"); kt_format::format_fixed(out, b.low, 4);
             out.append(",\"c\":"); kt_format::format_fixed(out, b.close, 4);
             out.append(",\"v\":"); kt_format::format_fixed(out, b.volume, 2);
+            out.append(",\"tbv\":"); kt_format::format_fixed(out, b.taker_buy_vol, 2);
+            out.append(",\"n\":"); format(out, b.trade_count);
             out.push('}');
         }
         out.append("]}");
@@ -782,6 +785,120 @@ fn dispatch(
         out.append(",\"cards\":");
         out.append(cards_json[..]);
         out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/orderflow?symbol=BTCUSDT  (real L2 order book, spread, OBI, liquidity walls & tape delta)
+    if p == "/v1/orderflow" && (req.method[..] == "GET" || req.method[..] == "POST") {
+        var sym: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym);
+        var norm_s: u8[..32] = "";
+        if !kplugin::normalize_symbol(if sym.len > 0 { sym[..] } else { "BTCUSDT" }, norm_s) {
+            kplugin::copy_trunc_str32(norm_s, "BTCUSDT");
+        }
+        var ob = kt_orderflow::OrderBookL2 { .. };
+        var ob_src: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !kt_data::fetch_live_orderbook(norm_s[..], ob, ob_src, err) {
+            json_err(resp, 502, "orderflow_unavailable", if err.len > 0 { err[..] } else { "Unable to fetch L2 orderbook" });
+            return;
+        }
+        var trades: kt_model::AggTrade[>..] = [];
+        var tr_src: u8[>..] = [];
+        var tr_err: u8[>..] = [];
+        let _ = kt_data::fetch_live_trades(norm_s[..], trades, tr_src, tr_err);
+        var buy_vol: f64 = 0.0;
+        var sell_vol: f64 = 0.0;
+        for tr in trades {
+            if tr.is_buyer_maker { sell_vol += tr.qty; } else { buy_vol += tr.qty; }
+        }
+        var walls: kt_orderflow::LiquidityWall[>..] = [];
+        let _ = kt_orderflow::ob_detect_walls(ob, 2.5, walls);
+
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":");
+        json::format_string(out, norm_s[..]);
+        out.append(",\"source\":");
+        json::format_string(out, ob_src[..]);
+        out.append(",\"updateId\":"); format(out, ob.last_update_id);
+        out.append(",\"bestBid\":"); kt_format::format_fixed(out, kt_orderflow::ob_best_bid(ob), 4);
+        out.append(",\"bestAsk\":"); kt_format::format_fixed(out, kt_orderflow::ob_best_ask(ob), 4);
+        out.append(",\"spreadBps\":"); kt_format::format_fixed(out, kt_orderflow::ob_spread_bps(ob), 3);
+        out.append(",\"weightedMid\":"); kt_format::format_fixed(out, kt_orderflow::ob_weighted_mid(ob), 4);
+        out.append(",\"imbalanceTop10\":"); kt_format::format_fixed(out, kt_orderflow::ob_imbalance(ob, 10), 4);
+        out.append(",\"bidLevels\":"); format(out, ob.bid_count);
+        out.append(",\"askLevels\":"); format(out, ob.ask_count);
+        out.append(",\"tapeCount\":"); format(out, trades.len);
+        out.append(",\"tapeBuyVol\":"); kt_format::format_fixed(out, buy_vol, 4);
+        out.append(",\"tapeSellVol\":"); kt_format::format_fixed(out, sell_vol, 4);
+        out.append(",\"tapeDelta\":"); kt_format::format_fixed(out, buy_vol - sell_vol, 4);
+        out.append(",\"walls\":[");
+        let wc = min(walls.len, 12);
+        for i in 0..wc {
+            if i > 0 { out.push(','); }
+            out.append("{\"side\":");
+            json::format_string(out, if walls[i].is_bid { "bid" } else { "ask" });
+            out.append(",\"price\":"); kt_format::format_fixed(out, walls[i].price, 4);
+            out.append(",\"qty\":"); kt_format::format_fixed(out, walls[i].qty, 4);
+            out.append(",\"ratio\":"); kt_format::format_fixed(out, walls[i].ratio, 2);
+            out.push('}');
+        }
+        out.append("]}");
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/derivatives?symbol=BTC-PERP  (live Funding Rate, Open Interest, Mark/Oracle Basis)
+    if p == "/v1/derivatives" && (req.method[..] == "GET" || req.method[..] == "POST") {
+        var sym: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym);
+        let qsym: const u8[:] = if sym.len > 0 { sym[..] } else { "BTC-PERP" };
+        var snap = kt_model::DerivativePoint { .. };
+        var hist: kt_model::DerivativePoint[>..] = [];
+        var src: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !kt_data::fetch_derivatives_snapshot(qsym, snap, hist, src, err) {
+            json_err(resp, 502, "derivatives_unavailable", if err.len > 0 { err[..] } else { "Unable to fetch derivatives snapshot" });
+            return;
+        }
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":");
+        json::format_string(out, qsym);
+        out.append(",\"source\":");
+        json::format_string(out, src[..]);
+        out.append(",\"fundingRate\":"); kt_format::format_fixed(out, snap.funding_rate, 8);
+        out.append(",\"openInterest\":"); kt_format::format_fixed(out, snap.open_interest, 4);
+        out.append(",\"markPrice\":"); kt_format::format_fixed(out, snap.mark_price, 4);
+        out.append(",\"oraclePrice\":"); kt_format::format_fixed(out, snap.oracle_price, 4);
+        out.append(",\"basisBps\":"); kt_format::format_fixed(out, snap.basis_bps, 3);
+        out.append(",\"historyCount\":"); format(out, hist.len);
+        out.push('}');
+        kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+
+    // GET /v1/filings?symbol=NVDA  (official SEC EDGAR 10-K / 10-Q / 8-K filings as TimelineMarks)
+    if p == "/v1/filings" && req.method[..] == "GET" {
+        var sym: u8[>..] = []; let _ = kboot_http::req_query(req, "symbol", sym);
+        let qsym: const u8[:] = if sym.len > 0 { sym[..] } else { "NVDA" };
+        var marks: kt_model::TimelineMark[>..] = [];
+        var err: u8[>..] = [];
+        if !kt_data::fetch_sec_edgar_filings(qsym, 16, marks, err) {
+            json_err(resp, 502, "filings_unavailable", if err.len > 0 { err[..] } else { "Unable to fetch SEC filings" });
+            return;
+        }
+        var out: u8[>..] = [];
+        out.append("{\"ok\":true,\"symbol\":");
+        json::format_string(out, qsym);
+        out.append(",\"filings\":[");
+        for i in 0..marks.len {
+            if i > 0 { out.push(','); }
+            out.append("{\"timeMs\":"); format(out, marks[i].time);
+            out.append(",\"form\":"); json::format_string(out, marks[i].label[..]);
+            out.append(",\"title\":"); json::format_string(out, marks[i].title[..]);
+            out.append(",\"detail\":"); json::format_string(out, marks[i].detail[..]);
+            out.push('}');
+        }
+        out.append("]}");
         kboot_http::resp_json(resp, 200, out[..]);
         return;
     }
