@@ -28,6 +28,8 @@ root struct CliOpts {
     dry_run: bool = false,
     @kcli::Flag("confirm", "Authorize mutating or externally visible action (alert/share)")
     confirm: bool = false,
+    @kcli::Flag("institutional", "Run Pine v2 institutional friction backtest + WFO + Monte Carlo")
+    institutional: bool = false,
     @kcli::Flag("json", "Emit machine-readable JSON")
     json_out: bool = false,
 }
@@ -67,6 +69,7 @@ fn main() {
     let c_backtest = kcli::ensure_command_path(app, "backtest", "Run sandboxed Pine strategy backtest");
     let c_orderflow = kcli::ensure_command_path(app, "orderflow", "Fetch live L2 orderbook, OBI, liquidity walls & tape delta");
     let c_deriv     = kcli::ensure_command_path(app, "derivatives", "Fetch live perp Funding Rate, Open Interest & Basis");
+    let c_risk      = kcli::ensure_command_path(app, "risk", "Compute formally verified position sizing, liquidation & portfolio VaR");
     let c_share    = kcli::ensure_command_path(app, "share", "Share chart/backtest card to KChat [--confirm]");
 
     var ctx = kcli::Context { .. };
@@ -150,6 +153,46 @@ fn main() {
         return;
     }
 
+    if inv.command == c_risk {
+        var bars: kt_model::OHLCV[>..] = [];
+        kt_data::generate_fixture_bars(sym[..], tf[..], 240, bars);
+        let entry = bars[bars.len - 1].close;
+        let plan = kt_risk::compute_fixed_risk_size(10000.0, 100, entry, entry * 0.98, entry * 1.04, 2.0, 0.005, true);
+        var b1: kt_model::OHLCV[>..] = [];
+        var b2: kt_model::OHLCV[>..] = [];
+        kt_data::generate_fixture_bars("ETHUSDT", tf[..], 240, b1);
+        kt_data::generate_fixture_bars("NVDA", tf[..], 240, b2);
+        var r0: f64[>..] = []; var r1: f64[>..] = []; var r2: f64[>..] = [];
+        kt_risk::compute_returns_from_bars(bars[..], r0);
+        kt_risk::compute_returns_from_bars(b1[..], r1);
+        kt_risk::compute_returns_from_bars(b2[..], r2);
+        var flat: f64[>..] = [];
+        for v in r0 { flat.push(v); }
+        for v in r1 { flat.push(v); }
+        for v in r2 { flat.push(v); }
+        var offs: i64[>..] = [0, r0.len, r0.len + r1.len];
+        var lens: i64[>..] = [r0.len, r1.len, r2.len];
+        var wts: f64[>..] = [0.5, 0.3, 0.2];
+        var pr = kt_risk::PortfolioRiskReport { .. };
+        kt_risk::compute_portfolio_risk(flat[..], offs[..], lens[..], wts[..], 0, 365.0, pr);
+
+        out.append("{\"ok\":true,\"symbol\":"); json::format_string(out, sym[..]);
+        out.append(",\"positionPlan\":{\"allowed\":"); out.append(if plan.allowed { "true" } else { "false" });
+        out.append(",\"entry\":"); kt_format::format_fixed(out, entry, 4);
+        out.append(",\"qty\":"); kt_format::format_fixed(out, plan.qty, 6);
+        out.append(",\"notional\":"); kt_format::format_fixed(out, plan.notional, 2);
+        out.append(",\"riskAmount\":"); kt_format::format_fixed(out, plan.risk_amount, 2);
+        out.append(",\"rrRatio\":"); kt_format::format_fixed(out, plan.rr_ratio, 3);
+        out.append(",\"liqPrice\":"); kt_format::format_fixed(out, plan.liq_price, 4);
+        out.append("},\"portfolioRisk\":{\"var95Pct\":"); kt_format::format_fixed(out, pr.var_95_pct, 3);
+        out.append(",\"cvar95Pct\":"); kt_format::format_fixed(out, pr.cvar_95_pct, 3);
+        out.append(",\"var99Pct\":"); kt_format::format_fixed(out, pr.var_99_pct, 3);
+        out.append(",\"annVolPct\":"); kt_format::format_fixed(out, pr.ann_vol_pct, 2);
+        out.append("}}\n");
+        write_stdout(out[..]);
+        return;
+    }
+
     if inv.command == c_quote || inv.command == c_ta {
         if opts.dry_run {
             write_stdout(str("{\"ok\":true,\"dryRun\":true,\"symbol\":\"", sym[..], "\",\"tf\":\"", tf[..], "\"}\n"));
@@ -189,6 +232,40 @@ fn main() {
         }
         if opts.dry_run {
             write_stdout(str("{\"ok\":true,\"dryRun\":true,\"symbol\":\"", sym[..], "\",\"tf\":\"", tf[..], "\",\"scriptBytes\":", pine_src.len, "}\n"));
+            return;
+        }
+        if opts.institutional {
+            var bars_i: kt_model::OHLCV[>..] = [];
+            kt_data::generate_fixture_bars(sym[..], tf[..], 360, bars_i);
+            let cfg_i = kt_backtest::BacktestConfig {
+                initial_capital: 10000.0, taker_fee_bps: 5.0, slippage_bps: 3.0,
+                stop_loss_pct: 2.5, take_profit_pct: 5.0, risk_per_trade_bps: 100, ..
+            };
+            var ar_i = kt_model::IndicatorArena { .. };
+            var in_i = kt_model::IndicatorInstance { overlay: true, is_script: true, .. };
+            var an_i = kt_backtest::BacktestAnalytics { .. };
+            var is_i: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+            var ic_i: i64 = 0;
+            let d_i = kt_script::run_pine_strategy_institutional(pine_src[..], bars_i[..], cfg_i, kt_script::PineLimits { .. }, in_i, ar_i, an_i, is_i, ic_i);
+            if !d_i.ok {
+                write_stderr(str("{\"ok\":false,\"error\":\"", d_i.message[..], "\",\"line\":", d_i.line_num, "}\n"));
+                exit(1);
+            }
+            var fasts: i64[>..] = [5, 9, 13]; var slows: i64[>..] = [18, 25, 35];
+            var wfo = kt_backtest::WalkForwardReport { .. };
+            kt_backtest::run_ema_walk_forward(bars_i[..], 3, 70, fasts[..], slows[..], cfg_i, wfo);
+            let mc = kt_backtest::run_monte_carlo_trades(an_i.trades[..], 10000.0, 200, 25.0, 42);
+            out.append("{\"ok\":true,\"mode\":\"institutional\",\"totalTrades\":"); format(out, an_i.total_trades);
+            out.append(",\"netPnlPct\":"); kt_format::format_fixed(out, an_i.net_pnl_pct, 2);
+            out.append(",\"sharpeRatio\":"); kt_format::format_fixed(out, an_i.sharpe_ratio, 3);
+            out.append(",\"sortinoRatio\":"); kt_format::format_fixed(out, an_i.sortino_ratio, 3);
+            out.append(",\"maxDrawdownPct\":"); kt_format::format_fixed(out, an_i.max_drawdown_pct, 2);
+            out.append(",\"totalFees\":"); kt_format::format_fixed(out, an_i.total_fees, 2);
+            out.append(",\"wfoOosPnlPct\":"); kt_format::format_fixed(out, wfo.oos_net_pnl_pct, 2);
+            out.append(",\"mcDdP95Pct\":"); kt_format::format_fixed(out, mc.dd_p95_pct, 2);
+            out.append(",\"mcRuinProbPct\":"); kt_format::format_fixed(out, mc.ruin_prob_pct, 2);
+            out.append("}\n");
+            write_stdout(out[..]);
             return;
         }
         var bars: kt_model::OHLCV[>..] = [];

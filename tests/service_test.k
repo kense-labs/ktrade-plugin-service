@@ -51,4 +51,10 @@ fn test_idempotent_alerts_and_analysis() {
     var pine2: u8[>..] = [];
     assert(ktp_store::load_recipe(db, "rec_test_1", rjson2, pine2));
     assert(pine2[..] == "plot(close)" && rjson2.len > 10);
+
+    // P2 Institutional Risk & Backtest API smoke verification via verified kernels
+    let plan = kt_risk::compute_fixed_risk_size(10000.0, 100, 100.0, 98.0, 104.0, 2.0, 0.005, true);
+    assert(plan.allowed && abs(plan.risk_amount - 100.0) < 0.01 && abs(plan.rr_ratio - 2.0) < 0.01);
+    assert(kt_risk::circuit_breaker_allow(100, 300, 400, 1000, 200, 500));
+    assert(!kt_risk::circuit_breaker_allow(300, 300, 400, 1000, 200, 500));
 }
